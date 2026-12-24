@@ -1,11 +1,12 @@
-"""受限消息同步：通过 Takeout Session 重新拉取被平台封禁的消息并转发。
+"""Restricted message sync: re-fetch globally restricted messages via a Takeout session and forward them.
 
-与 Syncer 的区别：
-- Syncer: 同步全量历史，受限消息通过 Takeout 内联转发
-- RestrictedSyncer: 仅补发受限消息，利用 Takeout 绕过限制
+Difference from Syncer:
+- Syncer: syncs full history, forwarding restricted messages inline via Takeout
+- RestrictedSyncer: only resends restricted messages, bypassing restrictions via Takeout
 """
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 
 from telethon import TelegramClient, errors
@@ -15,8 +16,10 @@ from core.base_component import SyncComponentBase
 from core.message_logic import (
     build_forward_units,
     detect_hard_restriction,
+    is_allowed_media_type,
     is_chat_globally_restricted,
     is_file_media,
+    resolve_caption,
 )
 from core.media_transfer import MediaTransferHelper
 from db.database import Database
@@ -31,14 +34,18 @@ class RestrictedSyncer(SyncComponentBase):
         super().__init__(bot, userbot, db, config, userbot_manager=userbot_manager)
 
     # ------------------------------------------------------------------
-    # Takeout 转发核心
+    # Takeout forwarding core
     # ------------------------------------------------------------------
 
     @staticmethod
     async def _copy_single(takeout: TelegramClient, msg: Message,
-                           target_chat_id: int, topic_id: int | None) -> int | None:
-        """通过 Takeout 会话复制单条消息到目标群。"""
+                           target_chat_id: int, topic_id: int | None,
+                           caption_mode: str = "original",
+                           custom_caption: str = "") -> int | None:
+        """Copy a single message to the target chat via a Takeout session."""
         reply_to = topic_id if topic_id else None
+        caption = resolve_caption(msg.text, caption_mode, custom_caption)
+        entities = msg.entities if (caption_mode or "original").strip().lower() == "original" else None
         if is_file_media(msg):
             send_kwargs = {}
             is_video = MediaTransferHelper.is_video_message(msg)
@@ -48,12 +55,12 @@ class RestrictedSyncer(SyncComponentBase):
                 attrs = MediaTransferHelper.get_document_attributes(msg)
                 if attrs:
                     send_kwargs["attributes"] = attrs
-            logger.info("受限单条复制: msg=%s has_video=%s supports_streaming=%s",
+            logger.info("Restricted single copy: msg=%s has_video=%s supports_streaming=%s",
                         msg.id, is_video, bool(send_kwargs.get("supports_streaming")))
             result = await takeout.send_file(
                 target_chat_id, msg.media,
-                caption=msg.text or "",
-                formatting_entities=msg.entities,
+                caption=caption,
+                formatting_entities=entities,
                 reply_to=reply_to,
                 **send_kwargs,
             )
@@ -69,8 +76,10 @@ class RestrictedSyncer(SyncComponentBase):
 
     @staticmethod
     async def _copy_album(takeout: TelegramClient, msgs: list[Message],
-                          target_chat_id: int, topic_id: int | None) -> list[int]:
-        """通过 Takeout 会话以相册形式复制多条媒体消息。"""
+                          target_chat_id: int, topic_id: int | None,
+                          caption_mode: str = "original",
+                          custom_caption: str = "") -> list[int]:
+        """Copy multiple media messages as an album via a Takeout session."""
         reply_to = topic_id if topic_id else None
         media_msgs = [m for m in msgs if is_file_media(m)]
         if not media_msgs:
@@ -81,6 +90,7 @@ class RestrictedSyncer(SyncComponentBase):
             if MediaTransferHelper.is_video_message(m):
                 MediaTransferHelper.ensure_video_streaming(m)
 
+        is_original_caption = (caption_mode or "original").strip().lower() == "original"
         if len(media_msgs) == 1:
             m = media_msgs[0]
             send_kwargs = {}
@@ -90,23 +100,23 @@ class RestrictedSyncer(SyncComponentBase):
                 attrs = MediaTransferHelper.get_document_attributes(m)
                 if attrs:
                     send_kwargs["attributes"] = attrs
-            logger.info("受限相册单条复制: msg=%s has_video=%s supports_streaming=%s",
+            logger.info("Restricted album single copy: msg=%s has_video=%s supports_streaming=%s",
                         m.id, is_video, bool(send_kwargs.get("supports_streaming")))
             result = await takeout.send_file(
                 target_chat_id, m.media,
-                caption=m.text or "",
-                formatting_entities=m.entities,
+                caption=resolve_caption(m.text, caption_mode, custom_caption),
+                formatting_entities=m.entities if is_original_caption else None,
                 reply_to=reply_to,
                 **send_kwargs,
             )
             return [result.id] if result else []
 
         files = [m.media for m in media_msgs]
-        captions = [m.text or "" for m in media_msgs]
+        captions = [resolve_caption(m.text, caption_mode, custom_caption) for m in media_msgs]
         send_kwargs = {}
         if has_video:
             send_kwargs["supports_streaming"] = True
-        logger.info("受限相册多条复制: count=%d has_video=%s supports_streaming=%s",
+        logger.info("Restricted album multi copy: count=%d has_video=%s supports_streaming=%s",
                     len(media_msgs), has_video, bool(send_kwargs.get("supports_streaming")))
         result = await takeout.send_file(
             target_chat_id, files,
@@ -121,7 +131,7 @@ class RestrictedSyncer(SyncComponentBase):
         return [result.id] if getattr(result, "id", None) else []
 
     # ------------------------------------------------------------------
-    # 消息收集阶段（普通 userbot 拉历史，筛选受限消息 ID）
+    # Message collection stage (regular UserBot scans history for restricted IDs)
     # ------------------------------------------------------------------
 
     async def _collect_restricted_ids(
@@ -132,9 +142,9 @@ class RestrictedSyncer(SyncComponentBase):
         notify: Callable[[str], Awaitable[None]],
         userbot: TelegramClient | None = None,
     ) -> tuple[list[int], int] | tuple[None, int]:
-        """扫描源的全部历史消息，收集被判定为受限的消息 ID 列表。
+        """Scan full source history and collect message IDs detected as restricted.
 
-        返回 (restricted_ids, total_scanned)。失败时 restricted_ids 为 None。
+        Returns (restricted_ids, total_scanned). restricted_ids is None on failure.
         """
         ub = userbot or self.userbot
         restricted_ids: list[int] = []
@@ -158,23 +168,26 @@ class RestrictedSyncer(SyncComponentBase):
                 if isinstance(msg, MessageService):
                     continue
                 total_scanned += 1
+                allowed_types = (self.config or {}).get("forward_filter", {}).get("allowed_types")
+                if allowed_types and not is_allowed_media_type(msg, allowed_types):
+                    continue
                 restricted, _ = detect_hard_restriction(chat_globally_restricted, msg)
                 if restricted:
                     restricted_ids.append(msg.id)
         except errors.FloodWaitError as e:
-            logger.warning("受限同步任务 #%s 扫描时 FloodWait %ds", task_id, e.seconds)
+            logger.warning("Restricted sync #%s FloodWait %ds while scanning", task_id, e.seconds)
             await asyncio.sleep(e.seconds)
             return [], total_scanned
         except Exception as e:
             if await self._handle_collect_error(task_id, e, notify):
                 return None, total_scanned
-            logger.error("受限同步任务 #%s 扫描异常: %s", task_id, e)
-            await notify(f"❌ 受限同步 #{task_id} 扫描失败: {e}")
+            logger.error("Restricted sync #%s scan error: %s", task_id, e)
+            await notify(f"❌ Restricted sync #{task_id} scan failed: {e}")
             return None, total_scanned
         return restricted_ids, total_scanned
 
     # ------------------------------------------------------------------
-    # Takeout 阶段：用 Takeout 重新拉取并转发
+    # Takeout stage: re-fetch and forward via Takeout
     # ------------------------------------------------------------------
 
     async def _forward_restricted_batch(
@@ -187,13 +200,13 @@ class RestrictedSyncer(SyncComponentBase):
         msg_ids: list[int],
         notify: Callable[[str], Awaitable[None]],
     ) -> tuple[int, int]:
-        """使用 Takeout 拉取一批受限消息 ID 并转发。返回 (成功数, 失败数)。"""
+        """Fetch a batch of restricted message IDs via Takeout and forward them. Returns (success_count, fail_count)."""
         real_chat_id = self._ensure_supergroup_id(source_chat_id)
 
         try:
             messages = await takeout.get_messages(real_chat_id, ids=msg_ids)
         except Exception as e:
-            logger.error("受限同步 #%s Takeout 获取消息失败: %s", task_id, e)
+            logger.error("Restricted sync #%s Takeout get_messages failed: %s", task_id, e)
             return 0, len(msg_ids)
 
         valid_msgs = [m for m in messages if m]
@@ -209,11 +222,15 @@ class RestrictedSyncer(SyncComponentBase):
                 break
             await self.rl.wait()
             target_ids = []
+            filter_cfg = (self.config or {}).get("forward_filter", {})
+            caption_mode = str(filter_cfg.get("caption_mode", "original")).strip().lower()
+            custom_caption = str(filter_cfg.get("custom_caption", "") or "")
             try:
                 if kind == "album":
                     album_msgs = [m for m in valid_msgs if m.id in source_ids]
                     target_ids = await self._copy_album(
-                        takeout, album_msgs, target_chat_id, target_topic_id
+                        takeout, album_msgs, target_chat_id, target_topic_id,
+                        caption_mode=caption_mode, custom_caption=custom_caption,
                     )
                     for src_id, tgt_id in zip(source_ids, target_ids):
                         await models.save_message_map(self.db, task_id, src_id, tgt_id)
@@ -230,7 +247,8 @@ class RestrictedSyncer(SyncComponentBase):
                         )
                         continue
                     tgt_id = await self._copy_single(
-                        takeout, msg, target_chat_id, target_topic_id
+                        takeout, msg, target_chat_id, target_topic_id,
+                        caption_mode=caption_mode, custom_caption=custom_caption,
                     )
                     if tgt_id:
                         await models.save_message_map(self.db, task_id, src_id, tgt_id)
@@ -239,11 +257,11 @@ class RestrictedSyncer(SyncComponentBase):
                     else:
                         fail_count += 1
             except errors.FloodWaitError as e:
-                logger.warning("受限同步 #%s FloodWait %ds", task_id, e.seconds)
+                logger.warning("Restricted sync #%s FloodWait %ds", task_id, e.seconds)
                 await asyncio.sleep(e.seconds)
                 fail_count += len(source_ids)
             except Exception as e:
-                logger.warning("受限同步 #%s 转发异常 ids=%s: %s", task_id, source_ids, e)
+                logger.warning("Restricted sync #%s forward error ids=%s: %s", task_id, source_ids, e)
                 fail_count += len(source_ids)
 
             self._log_forward_result(
@@ -253,7 +271,7 @@ class RestrictedSyncer(SyncComponentBase):
         return success_count, fail_count
 
     # ------------------------------------------------------------------
-    # 公开入口
+    # Public entry point
     # ------------------------------------------------------------------
 
     async def start_sync(
@@ -268,7 +286,7 @@ class RestrictedSyncer(SyncComponentBase):
         notify_reply_to_msg_id: int | None = None,
         userbot: TelegramClient | None = None,
     ):
-        """执行受限消息同步任务。"""
+        """Run a restricted message sync task."""
         self._cancel_flags[task_id] = False
         active_userbot = await self.get_active_userbot(source_chat_id, userbot)
         phone = getattr(active_userbot, "_phone", "default")
@@ -277,12 +295,12 @@ class RestrictedSyncer(SyncComponentBase):
             await self._notify(notify_chat_id, notify_topic_id, notify_reply_to_msg_id, text)
 
         logger.info(
-            "受限同步任务 #%s 开始: source=%s topic=%s (UserBot: %s)",
+            "Restricted sync task #%s started: source=%s topic=%s (UserBot: %s)",
             task_id, source_chat_id, source_topic_id, phone
         )
 
-        # 阶段 1: 扫描收集受限消息 ID
-        await _notify("🔍 正在扫描源消息，识别受限内容...")
+        # Stage 1: scan and collect restricted message IDs
+        await _notify("🔍 Scanning source messages for restricted content...")
         restricted_ids, total_scanned = await self._collect_restricted_ids(
             task_id, source_chat_id, source_topic_id, _notify, userbot=active_userbot
         )
@@ -293,27 +311,28 @@ class RestrictedSyncer(SyncComponentBase):
         if not restricted_ids:
             if self._cancel_flags.get(task_id):
                 await models.update_task_status(self.db, task_id, "paused")
-                await _notify("⏸ 受限同步已暂停")
+                await _notify("⏸ Restricted sync paused")
             else:
                 await models.update_task_status(self.db, task_id, "completed")
                 await _notify(
-                    f"✅ 扫描完毕，共 {total_scanned} 条消息\n"
-                    f"未发现任何受限消息，无需同步"
+                    f"✅ Scan complete: {total_scanned} message(s)\n"
+                    f"No restricted messages found; nothing to sync"
                 )
             return
 
         total = len(restricted_ids)
-        logger.info("受限同步任务 #%s 扫描 %d 条消息，发现 %d 条受限", task_id, total_scanned, total)
+        logger.info("Restricted sync #%s scanned %d message(s), found %d restricted", task_id, total_scanned, total)
         await _notify(
-            f"📋 扫描完毕，共 {total_scanned} 条消息\n"
-            f"• 受限消息: {total} 条\n"
-            f"正在启动 Takeout 会话..."
+            f"📋 Scan complete: {total_scanned} message(s)\n"
+            f"• Restricted messages: {total}\n"
+            f"Starting Takeout session..."
         )
 
-        # 阶段 2: 启动 Takeout 分批拉取并转发
+        # Stage 2: start Takeout and forward in batches
         batch_size = 100
         total_success = 0
         total_fail = 0
+        sync_start = time.monotonic()
 
         try:
             async with active_userbot.takeout() as takeout:
@@ -321,7 +340,7 @@ class RestrictedSyncer(SyncComponentBase):
                     if self._cancel_flags.get(task_id):
                         await models.update_task_status(self.db, task_id, "paused")
                         await _notify(
-                            f"⏸ 受限同步已暂停，已完成 {total_success}/{total}"
+                            f"⏸ Restricted sync paused, completed {total_success}/{total}"
                         )
                         return
 
@@ -335,25 +354,30 @@ class RestrictedSyncer(SyncComponentBase):
                     total_fail += f
 
                     if (i + batch_size) < total and total > batch_size:
+                        processed = min(i + batch_size, total)
+                        elapsed = time.monotonic() - sync_start
+                        eta_secs = self._estimate_eta_seconds(processed, total, elapsed)
+                        eta_str = self._format_duration(eta_secs) if eta_secs is not None else "calculating..."
                         await _notify(
-                            f"📊 受限同步进度: {total_success}/{total}"
+                            f"📊 Restricted sync progress: {total_success}/{total}\n"
+                            f"⏱ Elapsed: {self._format_duration(elapsed)} | ETA: ~{eta_str}"
                         )
         except Exception as e:
-            logger.error("受限同步任务 #%s Takeout 会话异常: %s", task_id, e)
+            logger.error("Restricted sync #%s Takeout session error: %s", task_id, e)
             await models.update_task_status(self.db, task_id, "failed")
             await _notify(
-                f"❌ 受限同步 #{task_id} Takeout 会话异常: {e}\n"
-                f"• 已成功: {total_success} 条\n"
-                f"• 失败: {total_fail} 条"
+                f"❌ Restricted sync #{task_id} Takeout session error: {e}\n"
+                f"• Succeeded: {total_success}\n"
+                f"• Failed: {total_fail}"
             )
             return
 
         await models.update_task_status(self.db, task_id, "completed")
-        logger.info("受限同步任务 #%s 完成: 成功=%d 失败=%d", task_id, total_success, total_fail)
+        logger.info("Restricted sync #%s completed: succeeded=%d failed=%d", task_id, total_success, total_fail)
         await _notify(
-            f"✅ 受限消息同步完成\n"
-            f"• 源消息总数: {total_scanned} 条\n"
-            f"• 受限消息: {total} 条\n"
-            f"• Takeout 成功转发: {total_success} 条\n"
-            f"• 失败/无媒体: {total_fail} 条"
+            f"✅ Restricted message sync completed\n"
+            f"• Total source messages: {total_scanned}\n"
+            f"• Restricted messages: {total}\n"
+            f"• Forwarded via Takeout: {total_success}\n"
+            f"• Failed / no media: {total_fail}"
         )

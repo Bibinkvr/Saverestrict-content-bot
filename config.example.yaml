@@ -43,3 +43,11 @@ allow_public_resolve: true
 # 私聊解析返回消息时，是否在文字末尾嵌入原消息来源链接（格式：[Source Link](url)）
 append_source_link: true
 
+# 转发过滤与文案配置
+forward_filter:
+  # 允许转发的消息类型：video, document（或 file）, photo, text；留空 [] 表示全部转发
+  allowed_types: []
+  # 文案模式："original"（保留原文案）、"none"（清空文案）、"custom"（使用 custom_caption）
+  caption_mode: "original"
+  custom_caption: ""
+

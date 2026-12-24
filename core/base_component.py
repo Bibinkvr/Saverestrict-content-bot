@@ -1,4 +1,4 @@
-"""核心组件基类：统一注入 bot/userbot/db/config，提供共享方法。"""
+"""Core component base class: injects bot/userbot/db/config and provides shared helpers."""
 from __future__ import annotations
 
 import logging
@@ -17,7 +17,7 @@ from db import models
 
 
 class SyncComponentBase:
-    """轻量基类：持有 bot/userbot/db/config/rl，不创建 Forwarder。"""
+    """Lightweight base class: holds bot/userbot/db/config/rl without creating a Forwarder."""
 
     def __init__(
         self,
@@ -38,7 +38,7 @@ class SyncComponentBase:
     async def get_active_userbot(
         self, source_chat_id: int, userbot: TelegramClient | None = None
     ) -> TelegramClient:
-        """获取适用于该 source_chat_id 的 UserBot 客户端。"""
+        """Get the UserBot client applicable for this source_chat_id."""
         if userbot:
             return userbot
         if self.userbot_manager:
@@ -67,8 +67,30 @@ class SyncComponentBase:
         )
 
     @staticmethod
+    def _format_duration(seconds: float) -> str:
+        """Format a duration in seconds as e.g. '1h 23m 45s' or '45s'."""
+        total_secs = max(0, int(round(seconds)))
+        hours, rem = divmod(total_secs, 3600)
+        minutes, secs = divmod(rem, 60)
+        if hours > 0:
+            return f"{hours}h {minutes}m {secs}s"
+        if minutes > 0:
+            return f"{minutes}m {secs}s"
+        return f"{secs}s"
+
+    @staticmethod
+    def _estimate_eta_seconds(done: int, total: int, elapsed: float) -> float | None:
+        """Estimate remaining seconds from current throughput."""
+        if done <= 0 or total <= done or elapsed <= 0:
+            return None
+        rate = done / elapsed
+        if rate <= 0:
+            return None
+        return (total - done) / rate
+
+    @staticmethod
     def _ensure_supergroup_id(chat_id: int) -> int:
-        """确保 chat_id 为 -100 前缀的超级群/频道 ID（Takeout 需要）。"""
+        """Ensure chat_id is a -100-prefixed supergroup/channel ID (required by Takeout)."""
         n = abs(chat_id)
         if n > 10**12:
             return -int(str(n)) if chat_id > 0 else chat_id
@@ -84,29 +106,29 @@ class SyncComponentBase:
         target_ids: list[int],
         restricted: bool = False,
     ) -> None:
-        """统一打印每条/每组消息的转发日志。"""
-        tag = " [受限:Takeout]" if restricted else ""
+        """Log forwarding results consistently for each message/album."""
+        tag = " [Restricted:Takeout]" if restricted else ""
         if unit_kind == "album":
             if target_ids:
                 logger.info(
-                    "%s #%s album=%s%s 转发成功 -> target_msgs=%s",
+                    "%s #%s album=%s%s forwarded -> target_msgs=%s",
                     task_type, task_id, source_ids, tag, target_ids,
                 )
             else:
                 logger.info(
-                    "%s #%s album=%s%s 转发失败",
+                    "%s #%s album=%s%s forward failed",
                     task_type, task_id, source_ids, tag,
                 )
         else:
             src = source_ids[0] if source_ids else "?"
             if target_ids:
                 logger.info(
-                    "%s #%s msg=%s%s 转发成功 -> target_msg=%s",
+                    "%s #%s msg=%s%s forwarded -> target_msg=%s",
                     task_type, task_id, src, tag, target_ids[0],
                 )
             else:
                 logger.info(
-                    "%s #%s msg=%s%s 转发失败",
+                    "%s #%s msg=%s%s forward failed",
                     task_type, task_id, src, tag,
                 )
 
@@ -116,20 +138,20 @@ class SyncComponentBase:
         error: Exception,
         notify: Callable[[str], Awaitable[None]],
     ) -> bool:
-        """处理消息收集阶段的常见错误，返回 True 表示已处理。"""
+        """Handle common errors during message collection; returns True if handled."""
         if isinstance(error, (errors.ChannelPrivateError, errors.ChatAdminRequiredError)):
             await models.update_task_status(self.db, task_id, "failed")
-            await notify(f"❌ 任务 #{task_id} 失败: 源不可访问（{type(error).__name__}）")
+            await notify(f"❌ Task #{task_id} failed: source inaccessible ({type(error).__name__})")
             return True
         if isinstance(error, ValueError) and "input entity" in str(error):
             await models.update_task_status(self.db, task_id, "failed")
-            await notify(f"❌ 任务 #{task_id} 失败: UserBot 未加入该私有频道/群组")
+            await notify(f"❌ Task #{task_id} failed: UserBot has not joined this private channel/group")
             return True
         return False
 
 
 class ForwardingComponent(SyncComponentBase):
-    """含 Forwarder 的组件基类，供 Syncer / Monitor 使用。"""
+    """Component base class with Forwarder, used by Syncer / Monitor."""
 
     def __init__(
         self,

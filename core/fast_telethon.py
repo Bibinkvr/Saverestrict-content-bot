@@ -1,11 +1,11 @@
-"""FastTelethon: 安全型多连接并发传输引擎。
+"""FastTelethon: safe multi-connection concurrent transfer engine.
 
-吸收社区 Gist 评论区最佳实践：
-1. 使用 Telethon 官方 _borrow_exported_sender / _return_exported_sender 借调连接池。
-2. 严格的 try...finally 归还连接，杜绝连接泄漏与协程挂死。
-3. 严格限制并发连接数在 [2, 8] 之间（默认 4），避开 Telegram DC 速率风控与 FLOOD_PREMIUM_WAIT。
-4. 针对小文件与空文件进行除零保护与大小阈值分流（<10MB 直接抛出异常以便回退）。
-5. 随机 Seek 原子写与进度追踪，精准记录耗时与平均传输速率 (MB/s)。
+Community best practices:
+1. Uses Telethon's official _borrow_exported_sender / _return_exported_sender pool.
+2. Strict try...finally sender release to prevent connection leaks and hung tasks.
+3. Supports configurable concurrent connections (default 4) to avoid DC rate limits & FLOOD_PREMIUM_WAIT.
+4. Zero-division guards and size-threshold routing for small/empty files (<10MB falls back to native).
+5. Random-seek atomic writes and progress tracking with elapsed time & average throughput (MB/s).
 """
 
 import asyncio
@@ -18,14 +18,14 @@ from telethon.network import MTProtoSender
 
 logger = logging.getLogger("tg_forward_bot.fast_telethon")
 
-PART_SIZE = 512 * 1024  # 512 KB 分片（Telegram MTProto 允许的最大分片）
-MIN_PARALLEL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB（低于此体积并发握手得不偿失，直接走原生）
+PART_SIZE = 512 * 1024  # 512 KB part size (max allowed by Telegram MTProto)
+MIN_PARALLEL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB (below this, concurrent handshake overhead isn't worth it)
 MIN_CONNECTIONS = 1
 DEFAULT_CONNECTIONS = 4
 
 
 def clamp_connections(n: int) -> int:
-    """约束并发连接数下限（至少 1 条），不设硬编码上限，完全由配置决定。"""
+    """Enforce minimum connection count (>= 1); upper bound is controlled by config."""
     try:
         val = int(n)
     except (ValueError, TypeError):
@@ -34,14 +34,14 @@ def clamp_connections(n: int) -> int:
 
 
 async def _acquire_senders(client: TelegramClient, dc_id: int, count: int) -> tuple[list, any]:
-    """为指定 dc_id 获取 count 个可用的 MTProtoSender。
+    """Acquire count usable MTProtoSenders for the given dc_id.
 
-    1. 若 dc_id == client.session.dc_id（同机房，例如上传到自身机房）：
-       - Telegram 禁止向同一 DC 调用 ExportAuthorizationRequest。
-       - 直接复用 client.session.auth_key 创建 count 个独立的 MTProtoSender 连接。
-    2. 若 dc_id != client.session.dc_id（异地机房，例如从其他 DC 下载文件）：
-       - 首个连接使用 client._borrow_exported_sender(dc_id) 借调并完成授权导出/导入。
-       - 剩余的 count - 1 个连接复用首个借调 sender 的 auth_key 直连。
+    1. If dc_id == client.session.dc_id (same DC, e.g. uploading to home DC):
+       - Telegram forbids ExportAuthorizationRequest to the same DC.
+       - Reuse client.session.auth_key to open count independent MTProtoSender connections.
+    2. If dc_id != client.session.dc_id (remote DC, e.g. downloading from another DC):
+       - First connection borrows via client._borrow_exported_sender(dc_id) to export/import auth.
+       - Remaining count - 1 connections reuse the borrowed sender's auth_key.
     """
     is_same_dc = (dc_id == client.session.dc_id)
     senders = []
@@ -96,18 +96,18 @@ async def _acquire_senders(client: TelegramClient, dc_id: int, count: int) -> tu
 
 
 async def _release_senders(client: TelegramClient, senders: list, borrowed_sender) -> None:
-    """清理并断开所有额外创建的 sender，归还 borrowed_sender。"""
+    """Disconnect all extra senders and return borrowed_sender."""
     for s in senders:
         if s is not borrowed_sender:
             try:
                 await s.disconnect()
             except Exception as e:
-                logger.debug("[FastTelethon] 断开额外 Sender 异常: %s", e)
+                logger.debug("[FastTelethon] Error disconnecting extra sender: %s", e)
     if borrowed_sender:
         try:
             await client._return_exported_sender(borrowed_sender)
         except Exception as e:
-            logger.debug("[FastTelethon] 归还借调 Sender 异常: %s", e)
+            logger.debug("[FastTelethon] Error returning borrowed sender: %s", e)
 
 
 async def fast_download_file(
@@ -118,33 +118,33 @@ async def fast_download_file(
     connection_count: int = DEFAULT_CONNECTIONS,
     progress_callback=None,
 ) -> str:
-    """通过多连接并发分片高速下载 Telegram 媒体文件。
+    """Download a Telegram media file concurrently across multiple connections.
 
-    :param client: TelegramClient 实例 (通常为 UserBot)
-    :param location: 目标消息或媒体对象 (Message / Document / InputDocumentFileLocation 等)
-    :param out_file_path: 本地目标存储路径
-    :param file_size: 文件总字节大小 (若未提供则尝试自动解析)
-    :param connection_count: 并发连接数 (推荐 4, 范围 2-8)
-    :param progress_callback: 进度回调 (current_bytes, total_bytes)
-    :return: 写入完成的本地绝对文件路径
+    :param client: TelegramClient instance (typically UserBot)
+    :param location: Target message or media object (Message / Document / InputDocumentFileLocation, etc.)
+    :param out_file_path: Local destination file path
+    :param file_size: Total file size in bytes (auto-resolved if omitted)
+    :param connection_count: Concurrent connection count (recommended: 4, range: 2-8)
+    :param progress_callback: Progress callback (current_bytes, total_bytes)
+    :return: Local file path once written
     """
     start_time = time.monotonic()
 
-    # 1. 前置快速检查（若已传入 file_size）
+    # 1. Fast pre-check if file_size was provided
     if file_size is not None and file_size <= 0:
-        raise ValueError("文件大小无效或为空，终止并发下载")
+        raise ValueError("Invalid or empty file size; aborting concurrent download")
     if file_size is not None and file_size < MIN_PARALLEL_FILE_SIZE:
         raise ValueError(
-            f"文件大小 ({file_size / (1024 * 1024):.2f} MB) 低于并发加速阈值 "
-            f"({MIN_PARALLEL_FILE_SIZE / (1024 * 1024)} MB)，建议使用原生单连接"
+            f"File size ({file_size / (1024 * 1024):.2f} MB) is below concurrent threshold "
+            f"({MIN_PARALLEL_FILE_SIZE / (1024 * 1024)} MB); use native single-connection download"
         )
 
-    # 2. 解析目标位置与所属 DC
+    # 2. Resolve target location and DC
     dc_id, input_location = utils.get_input_location(location)
     if dc_id is None:
         dc_id = client.session.dc_id
 
-    # 3. 若未预传 file_size，则从 location 解析
+    # 3. Resolve file_size from location if not provided
     if file_size is None:
         if hasattr(location, "size") and location.size:
             file_size = location.size
@@ -156,27 +156,27 @@ async def fast_download_file(
                 file_size = doc.size
 
     if not file_size or file_size <= 0:
-        raise ValueError("无法解析文件大小或文件为空，不执行并发下载")
+        raise ValueError("Unable to resolve file size or file is empty; skipping concurrent download")
 
     if file_size < MIN_PARALLEL_FILE_SIZE:
         raise ValueError(
-            f"文件大小 ({file_size / (1024 * 1024):.2f} MB) 低于并发加速阈值 "
-            f"({MIN_PARALLEL_FILE_SIZE / (1024 * 1024)} MB)，建议使用原生单连接"
+            f"File size ({file_size / (1024 * 1024):.2f} MB) is below concurrent threshold "
+            f"({MIN_PARALLEL_FILE_SIZE / (1024 * 1024)} MB); use native single-connection download"
         )
 
-    # 3. 计算分片与连接数
+    # 3. Compute part count and active connections
     part_count = (file_size + PART_SIZE - 1) // PART_SIZE
     if part_count == 0:
-        raise ValueError("分片数为 0，终止下载")
+        raise ValueError("Part count is 0; aborting download")
 
     active_connections = min(clamp_connections(connection_count), part_count)
 
-    # 4. 确保本地目录并预分配文件
+    # 4. Ensure local directory exists and pre-allocate file
     os.makedirs(os.path.dirname(os.path.abspath(out_file_path)), exist_ok=True)
     with open(out_file_path, "wb") as f:
         f.truncate(file_size)
 
-    # 5. 准备并发任务队列
+    # 5. Prepare concurrent task queue
     queue = asyncio.Queue()
     for part_idx in range(part_count):
         offset = part_idx * PART_SIZE
@@ -190,7 +190,7 @@ async def fast_download_file(
     progress_lock = asyncio.Lock()
 
     logger.debug(
-        "[FastTelethon] 开始并发下载: DC=%s, 大小=%.2f MB, 分片数=%d, 连接数=%d",
+        "[FastTelethon] Starting concurrent download: DC=%s, size=%.2f MB, parts=%d, connections=%d",
         dc_id, file_size / (1024 * 1024), part_count, active_connections,
     )
 
@@ -210,7 +210,7 @@ async def fast_download_file(
                     last_err = None
                     for attempt in range(3):
                         try:
-                            # limit 需为 512KB 对齐
+                            # limit must be 512KB-aligned
                             res = await sender.send(
                                 functions.upload.GetFileRequest(
                                     location=input_location,
@@ -221,7 +221,7 @@ async def fast_download_file(
                             break
                         except errors.FloodWaitError as fe:
                             if fe.seconds <= 5:
-                                logger.warning("[FastTelethon] DC=%s 限频等待 %s 秒", dc_id, fe.seconds)
+                                logger.warning("[FastTelethon] DC=%s rate-limit wait %ss", dc_id, fe.seconds)
                                 await asyncio.sleep(fe.seconds)
                             else:
                                 raise
@@ -233,7 +233,7 @@ async def fast_download_file(
 
                     if not res or not getattr(res, "bytes", None):
                         raise RuntimeError(
-                            f"分片 #{part_idx} 下载失败或返回空数据: {last_err}"
+                            f"Part #{part_idx} download failed or returned empty data: {last_err}"
                         )
 
                     chunk_data = res.bytes[:limit]
@@ -251,7 +251,7 @@ async def fast_download_file(
 
                     queue.task_done()
 
-            # 并发执行所有 worker
+            # Run all workers concurrently
             tasks = [asyncio.create_task(worker(s)) for s in senders]
             await asyncio.gather(*tasks)
 
@@ -261,7 +261,7 @@ async def fast_download_file(
     elapsed = max(0.001, time.monotonic() - start_time)
     speed_mb = (file_size / (1024 * 1024)) / elapsed
     logger.info(
-        "[FastTelethon] 下载完成: 大小=%.2f MB, 耗时=%.2f 秒, 平均速率=%.2f MB/s",
+        "[FastTelethon] Download complete: size=%.2f MB, elapsed=%.2fs, avg_speed=%.2f MB/s",
         file_size / (1024 * 1024), elapsed, speed_mb,
     )
     return out_file_path
@@ -273,38 +273,38 @@ async def fast_upload_file(
     connection_count: int = DEFAULT_CONNECTIONS,
     progress_callback=None,
 ) -> types.InputFileBig | types.InputFile:
-    """通过多连接并发分片高速上传本地文件到 Telegram。
+    """Upload a local file to Telegram concurrently across multiple connections.
 
-    :param client: TelegramClient 实例 (通常为 Bot 或 UserBot)
-    :param file_path: 本地文件绝对路径
-    :param connection_count: 并发连接数 (推荐 4, 范围 2-8)
-    :param progress_callback: 进度回调 (current_bytes, total_bytes)
-    :return: 适用于 send_file 的 InputFileBig 或 InputFile 对象
+    :param client: TelegramClient instance (typically Bot or UserBot)
+    :param file_path: Local file path
+    :param connection_count: Concurrent connection count (recommended: 4, range: 2-8)
+    :param progress_callback: Progress callback (current_bytes, total_bytes)
+    :return: InputFileBig or InputFile for send_file
     """
     start_time = time.monotonic()
 
     if not os.path.isfile(file_path):
-        raise FileNotFoundError(f"文件不存在: {file_path}")
+        raise FileNotFoundError(f"File not found: {file_path}")
 
     file_size = os.path.getsize(file_path)
     if file_size <= 0:
-        raise ValueError("文件为空，无法执行并发上传")
+        raise ValueError("File is empty; cannot perform concurrent upload")
 
     if file_size < MIN_PARALLEL_FILE_SIZE:
         raise ValueError(
-            f"文件大小 ({file_size / (1024 * 1024):.2f} MB) 低于并发加速阈值 "
-            f"({MIN_PARALLEL_FILE_SIZE / (1024 * 1024)} MB)，建议使用原生单连接"
+            f"File size ({file_size / (1024 * 1024):.2f} MB) is below concurrent threshold "
+            f"({MIN_PARALLEL_FILE_SIZE / (1024 * 1024)} MB); use native single-connection upload"
         )
 
-    # 1. 基础分片计算
+    # 1. Basic part calculations
     part_count = (file_size + PART_SIZE - 1) // PART_SIZE
-    is_large = file_size > 10 * 1024 * 1024  # >10MB 使用大文件协议 SaveBigFilePartRequest
+    is_large = file_size > 10 * 1024 * 1024  # >10MB uses SaveBigFilePartRequest
     file_id = helpers.generate_random_long()
     file_name = os.path.basename(file_path)
     dc_id = client.session.dc_id
     active_connections = min(clamp_connections(connection_count), part_count)
 
-    # 2. 准备分片队列
+    # 2. Prepare part queue
     queue = asyncio.Queue()
     for part_idx in range(part_count):
         offset = part_idx * PART_SIZE
@@ -318,7 +318,7 @@ async def fast_upload_file(
     progress_lock = asyncio.Lock()
 
     logger.debug(
-        "[FastTelethon] 开始并发上传: DC=%s, 大小=%.2f MB, 分片数=%d, 连接数=%d, is_large=%s",
+        "[FastTelethon] Starting concurrent upload: DC=%s, size=%.2f MB, parts=%d, connections=%d, is_large=%s",
         dc_id, file_size / (1024 * 1024), part_count, active_connections, is_large,
     )
 
@@ -334,15 +334,15 @@ async def fast_upload_file(
                     except asyncio.QueueEmpty:
                         break
 
-                    # 读取分片
+                    # Read part
                     async with file_read_lock:
                         fh.seek(offset)
                         chunk_data = fh.read(limit)
 
                     if not chunk_data:
-                        raise RuntimeError(f"读取分片 #{part_idx} 数据为空 (offset={offset})")
+                        raise RuntimeError(f"Read empty data for part #{part_idx} (offset={offset})")
 
-                    # 构造请求
+                    # Build request
                     if is_large:
                         req = functions.upload.SaveBigFilePartRequest(
                             file_id=file_id,
@@ -357,14 +357,14 @@ async def fast_upload_file(
                             bytes=chunk_data,
                         )
 
-                    # 发送请求并重试
+                    # Send request with retries
                     for attempt in range(3):
                         try:
                             await sender.send(req)
                             break
                         except errors.FloodWaitError as fe:
                             if fe.seconds <= 5:
-                                logger.warning("[FastTelethon] 上传分片限频等待 %s 秒", fe.seconds)
+                                logger.warning("[FastTelethon] Upload part rate-limit wait %ss", fe.seconds)
                                 await asyncio.sleep(fe.seconds)
                             else:
                                 raise
@@ -372,7 +372,7 @@ async def fast_upload_file(
                             err_str = str(e)
                             if "FLOOD_PREMIUM_WAIT" in err_str:
                                 logger.error(
-                                    "[FastTelethon] 触发 Telegram 服务端 FLOOD_PREMIUM_WAIT 风控: %s",
+                                    "[FastTelethon] Hit Telegram server FLOOD_PREMIUM_WAIT limit: %s",
                                     err_str,
                                 )
                                 raise
@@ -390,7 +390,7 @@ async def fast_upload_file(
 
                     queue.task_done()
 
-            # 并发执行所有 worker
+            # Run all workers concurrently
             tasks = [asyncio.create_task(worker(s)) for s in senders]
             await asyncio.gather(*tasks)
 
@@ -400,7 +400,7 @@ async def fast_upload_file(
     elapsed = max(0.001, time.monotonic() - start_time)
     speed_mb = (file_size / (1024 * 1024)) / elapsed
     logger.info(
-        "[FastTelethon] 上传完成: 大小=%.2f MB, 耗时=%.2f 秒, 平均速率=%.2f MB/s",
+        "[FastTelethon] Upload complete: size=%.2f MB, elapsed=%.2fs, avg_speed=%.2f MB/s",
         file_size / (1024 * 1024), elapsed, speed_mb,
     )
 

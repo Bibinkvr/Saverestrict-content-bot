@@ -1,19 +1,78 @@
-"""消息判断与分组逻辑（私聊解析 / sync / monitor 共享）。"""
+"""Message classification and grouping logic (shared by private resolve / sync / monitor)."""
 from __future__ import annotations
 
 from telethon import TelegramClient
-from telethon.tl.types import Message, MessageMediaPhoto, MessageMediaDocument
+from telethon.tl.types import (
+    DocumentAttributeVideo,
+    Message,
+    MessageMediaDocument,
+    MessageMediaPhoto,
+)
 
 
 def is_file_media(msg: Message | None) -> bool:
-    """仅图片/文件视为可 send_file 的媒体。"""
+    """Only photos/documents are treated as media sendable via send_file."""
     if not msg:
         return False
     return isinstance(msg.media, (MessageMediaPhoto, MessageMediaDocument))
 
 
+def classify_media_type(msg: Message | None) -> str:
+    """Classify message media type: video | document | photo | text | empty."""
+    if not msg:
+        return "empty"
+    if isinstance(msg.media, MessageMediaPhoto):
+        return "photo"
+    if isinstance(msg.media, MessageMediaDocument):
+        doc = getattr(msg.media, "document", None)
+        if doc:
+            attrs = getattr(doc, "attributes", []) or []
+            if any(isinstance(a, DocumentAttributeVideo) for a in attrs):
+                return "video"
+            mime_type = getattr(doc, "mime_type", "") or ""
+            if mime_type.startswith("video/"):
+                return "video"
+        return "document"
+    if getattr(msg, "text", None):
+        return "text"
+    return "empty"
+
+
+def is_allowed_media_type(
+    msg: Message | None, allowed_types: list[str] | set[str] | tuple[str, ...] | None
+) -> bool:
+    """Return True if msg matches allowed_types (empty/None allows all)."""
+    if not allowed_types:
+        return True
+    normalized = set()
+    for item in allowed_types:
+        val = str(item).strip().lower()
+        if not val:
+            continue
+        if val == "file":
+            val = "document"
+        normalized.add(val)
+    if not normalized:
+        return True
+    return classify_media_type(msg) in normalized
+
+
+def resolve_caption(
+    original_text: str | None,
+    caption_mode: str = "original",
+    custom_caption: str = "",
+) -> str:
+    """Resolve output caption according to caption_mode ('original' | 'none' | 'custom')."""
+    mode = (caption_mode or "original").strip().lower()
+    if mode == "none":
+        return ""
+    if mode == "custom":
+        return custom_caption or ""
+    return original_text or ""
+
+
 def is_album_candidate(msg: Message | None, single: bool = False) -> bool:
-    """是否应按相册处理。"""
+    """Whether the message should be handled as an album."""
     if not msg or single:
         return False
     return bool(getattr(msg, "grouped_id", None)) and is_file_media(msg)
@@ -21,8 +80,8 @@ def is_album_candidate(msg: Message | None, single: bool = False) -> bool:
 
 def classify_message_kind(msg: Message | None, single: bool = False) -> str:
     """
-    统一消息类型判断。
-    返回值: album | media | text | empty
+    Unified message kind classification.
+    Returns: album | media | text | empty
     """
     if not msg:
         return "empty"
@@ -36,7 +95,7 @@ def classify_message_kind(msg: Message | None, single: bool = False) -> str:
 
 
 def normalize_messages(msgs) -> list[Message]:
-    """将 Telethon 单条/列表返回统一成列表，并过滤 None。"""
+    """Normalize Telethon single/list return values into a list, filtering None."""
     if not msgs:
         return []
     if isinstance(msgs, list):
@@ -46,7 +105,7 @@ def normalize_messages(msgs) -> list[Message]:
 
 def build_forward_units(messages: list[Message]) -> list[tuple[str, list[int]]]:
     """
-    将消息序列拆成统一转发单元:
+    Split a message sequence into unified forwarding units:
     - ("single", [msg_id])
     - ("album",  [msg_id1, msg_id2, ...])
     """
@@ -75,7 +134,7 @@ def build_forward_units(messages: list[Message]) -> list[tuple[str, list[int]]]:
 
 async def collect_album_messages(client: TelegramClient, chat_id: int,
                                  anchor_msg: Message, window: int = 10) -> list[Message]:
-    """围绕锚点消息收集同 grouped_id 的相册消息。"""
+    """Collect album messages sharing the same grouped_id around anchor_msg."""
     if not is_album_candidate(anchor_msg):
         return [anchor_msg] if anchor_msg else []
 
@@ -90,10 +149,10 @@ async def collect_album_messages(client: TelegramClient, chat_id: int,
 
 
 def has_platform_all_reason(reasons) -> bool:
-    """判断 restriction_reason 列表中是否包含 platform='all' 的条目。
+    """Check whether restriction_reason contains an entry with platform='all'.
 
-    支持 Telethon 原生对象和 dict 两种格式。
-    供 Forwarder.detect_restriction / RestrictedSyncer 等共用。
+    Supports both Telethon objects and dicts.
+    Shared by Forwarder.detect_restriction / RestrictedSyncer, etc.
     """
     for reason in reasons or []:
         platform = None
@@ -107,7 +166,7 @@ def has_platform_all_reason(reasons) -> bool:
 
 
 def is_chat_globally_restricted(entity) -> bool:
-    """判断 chat 实体是否为全平台封禁（restricted 且 reason.platform=all）。"""
+    """Check whether a chat entity is globally restricted (restricted and reason.platform=all)."""
     if not entity or not getattr(entity, "restricted", False):
         return False
     reasons = getattr(entity, "restriction_reason", None) or []
@@ -118,7 +177,7 @@ def detect_hard_restriction(
         chat_globally_restricted: bool,
         msg: Message | None = None,
 ) -> tuple[bool, str]:
-    """统一硬封禁判定：优先 chat 级，其次 message 级。"""
+    """Unified hard-restriction check: chat-level first, then message-level."""
     if chat_globally_restricted:
         return True, "chat.restricted+reason.platform_all"
     if is_restricted_message(msg):
@@ -127,7 +186,7 @@ def detect_hard_restriction(
 
 
 def is_restricted_message(msg: Message | None) -> bool:
-    """判断单条消息是否为全平台受限消息（restriction_reason.platform=all）。"""
+    """Check whether a single message is globally restricted (restriction_reason.platform=all)."""
     if not msg:
         return False
     reasons = getattr(msg, "restriction_reason", None) or []

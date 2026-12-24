@@ -1,6 +1,7 @@
-"""历史同步：分批获取源消息并转发到目标，支持断点续传与受限消息 Takeout 内联转发。"""
+"""Historical sync: fetch source messages in batches and forward to target, with resume support and inline Takeout forwarding for restricted messages."""
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 
 from telethon import TelegramClient, errors
@@ -10,6 +11,7 @@ from core.base_component import ForwardingComponent
 from core.message_logic import (
     build_forward_units,
     detect_hard_restriction,
+    is_allowed_media_type,
     is_chat_globally_restricted,
 )
 from core.restricted_syncer import RestrictedSyncer
@@ -49,7 +51,7 @@ class Syncer(ForwardingComponent):
                 all_msgs.append(msg)
         except Exception as error:
             if isinstance(error, errors.FloodWaitError):
-                logger.warning("同步任务 #%s 获取消息列表时 FloodWait %ds", task_id, error.seconds)
+                logger.warning("Sync task #%s FloodWait %ds while fetching messages", task_id, error.seconds)
                 await asyncio.sleep(error.seconds)
                 return []
             if await self._handle_collect_error(task_id, error, notify):
@@ -68,7 +70,7 @@ class Syncer(ForwardingComponent):
         source_ids: list[int],
         userbot: TelegramClient | None = None,
     ) -> tuple[int, int, list[int]]:
-        """转发普通消息单元，返回 (msg_count, last_msg_id, target_ids)。"""
+        """Forward a regular message unit; returns (msg_count, last_msg_id, target_ids)."""
         if unit_kind == "album":
             target_ids = await self.forwarder.forward_album(
                 source_chat_id, source_ids, target_chat_id, mode, target_topic_id,
@@ -95,7 +97,7 @@ class Syncer(ForwardingComponent):
         units: list[tuple[str, list[int]]],
         userbot: TelegramClient | None = None,
     ) -> tuple[dict[int, tuple[bool, str]], int]:
-        """预检查每个转发单元是否受限，返回缓存与受限消息总数。"""
+        """Pre-check whether each forwarding unit is restricted; returns cache and total restricted messages."""
         ub = userbot or self.userbot
         chat_globally_restricted = False
         try:
@@ -120,24 +122,24 @@ class Syncer(ForwardingComponent):
         return restriction_cache, restricted_total
 
     # ------------------------------------------------------------------
-    # Takeout 内联转发受限消息
+    # Inline Takeout forwarding for restricted messages
     # ------------------------------------------------------------------
 
     async def _open_takeout(self, userbot: TelegramClient | None = None):
-        """懒加载开启 Takeout 会话。"""
+        """Lazily open a Takeout session."""
         ub = userbot or self.userbot
         takeout = ub.takeout()
         return await takeout.__aenter__()
 
     @staticmethod
     async def _close_takeout(takeout) -> None:
-        """安全关闭 Takeout，用 shield 防止被 task cancel 打断。"""
+        """Safely close Takeout using shield to prevent interruption by task cancellation."""
         if takeout is None:
             return
         try:
             await asyncio.shield(takeout.__aexit__(None, None, None))
         except Exception as e:
-            logger.warning("关闭 Takeout 异常: %s", e)
+            logger.warning("Error closing Takeout: %s", e)
 
     async def _forward_restricted_unit(
         self,
@@ -149,12 +151,12 @@ class Syncer(ForwardingComponent):
         unit_kind: str,
         source_ids: list[int],
     ) -> tuple[int, int, list[int]]:
-        """通过 Takeout 转发受限消息单元，返回 (msg_count, last_msg_id, target_ids)。"""
+        """Forward a restricted message unit via Takeout; returns (msg_count, last_msg_id, target_ids)."""
         real_chat_id = self._ensure_supergroup_id(source_chat_id)
         try:
             messages = await takeout.get_messages(real_chat_id, ids=source_ids)
         except Exception as e:
-            logger.error("同步任务 #%s Takeout 获取消息失败 ids=%s: %s", task_id, source_ids, e)
+            logger.error("Sync task #%s Takeout get_messages failed ids=%s: %s", task_id, source_ids, e)
             return 0, source_ids[-1], []
 
         valid_msgs = [m for m in (messages if isinstance(messages, list) else [messages]) if m]
@@ -165,7 +167,9 @@ class Syncer(ForwardingComponent):
         try:
             if unit_kind == "album":
                 target_ids = await RestrictedSyncer._copy_album(
-                    takeout, valid_msgs, target_chat_id, target_topic_id
+                    takeout, valid_msgs, target_chat_id, target_topic_id,
+                    caption_mode=self.forwarder.caption_mode,
+                    custom_caption=self.forwarder.custom_caption,
                 )
                 for src_id, tgt_id in zip(source_ids, target_ids):
                     await models.save_message_map(self.db, task_id, src_id, tgt_id)
@@ -173,22 +177,24 @@ class Syncer(ForwardingComponent):
 
             msg = valid_msgs[0]
             tgt_id = await RestrictedSyncer._copy_single(
-                takeout, msg, target_chat_id, target_topic_id
+                takeout, msg, target_chat_id, target_topic_id,
+                caption_mode=self.forwarder.caption_mode,
+                custom_caption=self.forwarder.custom_caption,
             )
             if tgt_id:
                 await models.save_message_map(self.db, task_id, source_ids[0], tgt_id)
                 return 1, source_ids[0], [tgt_id]
             return 0, source_ids[0], []
         except errors.FloodWaitError as e:
-            logger.warning("同步任务 #%s Takeout FloodWait %ds", task_id, e.seconds)
+            logger.warning("Sync task #%s Takeout FloodWait %ds", task_id, e.seconds)
             await asyncio.sleep(e.seconds)
             return 0, source_ids[-1], []
         except Exception as e:
-            logger.warning("同步任务 #%s Takeout 转发异常 ids=%s: %s", task_id, source_ids, e)
+            logger.warning("Sync task #%s Takeout forward error ids=%s: %s", task_id, source_ids, e)
             return 0, source_ids[-1], []
 
     # ------------------------------------------------------------------
-    # 公开入口
+    # Public entry point
     # ------------------------------------------------------------------
 
     async def start_sync(self, task_id: int, source_chat_id: int,
@@ -199,11 +205,11 @@ class Syncer(ForwardingComponent):
                          notify_topic_id: int | None = None,
                          notify_reply_to_msg_id: int | None = None,
                          userbot: TelegramClient | None = None):
-        """执行历史同步任务。"""
+        """Run a historical sync task."""
         self._cancel_flags[task_id] = False
         active_userbot = await self.get_active_userbot(source_chat_id, userbot)
         phone = getattr(active_userbot, "_phone", "default")
-        logger.info("同步任务 #%s 选定 UserBot [%s] 执行", task_id, phone)
+        logger.info("Sync task #%s selected UserBot [%s]", task_id, phone)
 
         task = await models.get_task(self.db, task_id)
         offset_id = task["last_synced_msg_id"] if task else 0
@@ -213,7 +219,7 @@ class Syncer(ForwardingComponent):
                 notify_chat_id, notify_topic_id, notify_reply_to_msg_id, text,
             )
 
-        logger.info("同步任务 #%s 开始: source=%s topic=%s offset=%s",
+        logger.info("Sync task #%s started: source=%s topic=%s offset=%s",
                      task_id, source_chat_id, source_topic_id, offset_id)
 
         total_forwarded = 0
@@ -231,32 +237,51 @@ class Syncer(ForwardingComponent):
             return
         if not all_msgs and self._cancel_flags.get(task_id):
             await models.update_task_status(self.db, task_id, "paused")
-            await _notify("⏸ 同步已暂停，已完成 0/0")
+            await _notify("⏸ Sync paused, completed 0/0")
             return
 
         if source_topic_id and not all_msgs:
-            logger.warning("同步任务 #%s topic=%s 无消息，可能已关闭", task_id, source_topic_id)
+            logger.warning("Sync task #%s topic=%s has no messages (may be closed)", task_id, source_topic_id)
             await models.update_task_status(self.db, task_id, "failed")
-            await _notify(f"❌ 同步任务 #{task_id} 失败: 话题#{source_topic_id} 无消息（可能已关闭或不存在）")
+            await _notify(f"❌ Sync task #{task_id} failed: topic #{source_topic_id} has no messages (may be closed or non-existent)")
             return
 
+        total_scanned = len(all_msgs)
+        allowed_types = (self.config or {}).get("forward_filter", {}).get("allowed_types")
+        if allowed_types:
+            all_msgs = [m for m in all_msgs if is_allowed_media_type(m, allowed_types)]
+            logger.info(
+                "Sync task #%s filtered %d -> %d message(s) matching allowed_types=%s",
+                task_id, total_scanned, len(all_msgs), allowed_types,
+            )
+
         total = len(all_msgs)
-        logger.info("同步任务 #%s 共获取 %d 条消息", task_id, total)
+        logger.info("Sync task #%s fetched %d message(s)", task_id, total)
         units = build_forward_units(all_msgs)
         restriction_cache, restricted_messages = await self._precheck_restricted_units(
             source_chat_id, all_msgs, units, userbot=active_userbot
         )
+        rl_cfg = (self.config or {}).get("rate_limit", {})
+        fwd_interval = rl_cfg.get("forward_interval", [1, 2])
+        avg_interval = (float(fwd_interval[0]) + float(fwd_interval[1])) / 2 if len(fwd_interval) >= 2 else 1.5
+        batch_every = max(1, int(rl_cfg.get("batch_pause_every", 50)))
+        batch_pause = rl_cfg.get("batch_pause_time", [30, 60])
+        avg_pause = (float(batch_pause[0]) + float(batch_pause[1])) / 2 if len(batch_pause) >= 2 else 45.0
+        est_secs = len(units) * avg_interval + (len(units) // batch_every) * avg_pause
         await _notify(
-            f"📊 扫描完成，共 {total} 条消息"
-            f"\n• 受限消息: {restricted_messages} 条（将通过 Takeout 转发）"
-            f"\n• 普通消息: {max(total - restricted_messages, 0)} 条"
+            f"📊 Scan complete: {total} message(s) ({len(units)} unit(s))"
+            f"\n• Restricted: {restricted_messages} (will forward via Takeout)"
+            f"\n• Regular: {max(total - restricted_messages, 0)}"
+            f"\n• Estimated time (rate-limit baseline): ~{self._format_duration(est_secs)}"
         )
 
+        sync_start = time.monotonic()
+        last_notified_bucket = 0
         try:
             for kind, source_ids in units:
                 if self._cancel_flags.get(task_id):
                     await models.update_task_status(self.db, task_id, "paused")
-                    await _notify(f"⏸ 同步已暂停，已完成 {total_forwarded}/{total}")
+                    await _notify(f"⏸ Sync paused, completed {total_forwarded}/{total}")
                     return
 
                 is_restricted, restricted_field = restriction_cache.get(
@@ -264,13 +289,13 @@ class Syncer(ForwardingComponent):
                 )
 
                 if is_restricted:
-                    # 懒加载 Takeout
+                    # Lazily open Takeout
                     if takeout is None:
                         try:
                             takeout = await self._open_takeout(active_userbot)
                         except Exception as e:
-                            logger.error("同步任务 #%s Takeout 开启失败: %s", task_id, e)
-                            # 降级为跳过
+                            logger.error("Sync task #%s failed to open Takeout: %s", task_id, e)
+                            # Fallback: skip
                             last_msg_id = source_ids[-1]
                             await models.update_last_synced(self.db, task_id, last_msg_id)
                             restricted_fail += len(source_ids)
@@ -309,21 +334,33 @@ class Syncer(ForwardingComponent):
                     if not target_ids:
                         failed_units += 1
 
-                if total_forwarded % 100 == 0 and total_forwarded > 0:
-                    logger.info("同步任务 #%s 进度: %d/%d", task_id, total_forwarded, total)
-                    await _notify(f"📊 同步进度: {total_forwarded}/{total}")
+                bucket = total_forwarded // 50
+                if bucket > last_notified_bucket and total_forwarded > 0:
+                    last_notified_bucket = bucket
+                    elapsed = time.monotonic() - sync_start
+                    eta_secs = self._estimate_eta_seconds(total_forwarded, total, elapsed)
+                    eta_str = self._format_duration(eta_secs) if eta_secs is not None else "calculating..."
+                    logger.info(
+                        "Sync task #%s progress: %d/%d (elapsed=%s, eta=%s)",
+                        task_id, total_forwarded, total,
+                        self._format_duration(elapsed), eta_str,
+                    )
+                    await _notify(
+                        f"📊 Sync progress: {total_forwarded}/{total}\n"
+                        f"⏱ Elapsed: {self._format_duration(elapsed)} | ETA: ~{eta_str}"
+                    )
         finally:
             await self._close_takeout(takeout)
 
         await models.update_task_status(self.db, task_id, "completed")
-        logger.info("同步任务 #%s 完成，共转发 %d 条", task_id, total_forwarded)
+        logger.info("Sync task #%s completed, forwarded %d message(s)", task_id, total_forwarded)
 
-        restricted_line = f"\n• 受限(Takeout): {restricted_success} 条成功"
+        restricted_line = f"\n• Restricted (Takeout): {restricted_success} succeeded"
         if restricted_fail:
-            restricted_line += f", {restricted_fail} 条失败"
+            restricted_line += f", {restricted_fail} failed"
         await _notify(
-            "✅ 同步完成"
-            f"\n• 成功转发: {total_forwarded} 条"
+            "✅ Sync completed"
+            f"\n• Forwarded: {total_forwarded}"
             f"{restricted_line}"
-            f"\n• 其他失败: {failed_units} 组"
+            f"\n• Other failures: {failed_units} unit(s)"
         )

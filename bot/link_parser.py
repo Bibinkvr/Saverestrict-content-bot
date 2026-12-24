@@ -1,4 +1,4 @@
-"""Telegram 链接解析器：从各种格式的链接中提取 chat_id, msg_id, topic_id 等。"""
+"""Telegram link parser: extract chat_id, msg_id, topic_id, etc. from various link formats."""
 import logging
 import re
 from dataclasses import dataclass
@@ -12,19 +12,19 @@ logger = logging.getLogger("tg_forward_bot.link_parser")
 
 @dataclass
 class ParsedLink:
-    chat_id: int | str | None = None  # 数字 ID 或 username
+    chat_id: int | str | None = None  # Numeric ID or username
     msg_id: int | None = None
     topic_id: int | None = None
     comment_id: int | None = None
     is_private: bool = False
-    single: bool = False  # ?single 标记，只取集合中的单条
+    single: bool = False  # ?single flag: fetch only a single item from an album
 
     @property
     def has_topic(self) -> bool:
         return self.topic_id is not None
 
 
-# 公开频道/群组: https://t.me/channel 或 https://t.me/channel/123
+# Public channel/group: https://t.me/channel or https://t.me/channel/123
 _PUBLIC_TOPIC_MSG_RE = re.compile(
     r"https?://t\.me/([a-zA-Z_]\w{3,})/(\d+)/(\d+)")
 _PUBLIC_MSG_RE = re.compile(
@@ -32,24 +32,24 @@ _PUBLIC_MSG_RE = re.compile(
 _PUBLIC_CHAT_RE = re.compile(
     r"https?://t\.me/([a-zA-Z_]\w{3,})/?$")
 
-# 私有频道: https://t.me/c/123456 或 /c/123456/789 或 /c/123456/3/962
+# Private channel: https://t.me/c/123456 or /c/123456/789 or /c/123456/3/962
 _PRIVATE_RE = re.compile(
     r"https?://t\.me/c/(\d+)(?:/(\d+))?(?:/(\d+))?")
 
 
 def parse_link(url: str) -> ParsedLink | None:
-    """解析 Telegram 消息链接。"""
-    # 检测 ?single 标记
+    """Parse a Telegram message link."""
+    # Detect ?single flag
     is_single = "single" in url
-    # 清理查询参数，保留 comment
+    # Clean query params while preserving comment
     comment_id = None
     comment_match = re.search(r"[?&]comment=(\d+)", url)
     if comment_match:
         comment_id = int(comment_match.group(1))
-    # 去掉所有查询参数，只保留路径
+    # Strip all query params and fragments, keep path only
     url = url.split("?")[0].split("#")[0]
 
-    # 私有频道链接: /c/chat_id, /c/chat_id/msg_id, /c/chat_id/topic_id/msg_id
+    # Private channel link: /c/chat_id, /c/chat_id/msg_id, /c/chat_id/topic_id/msg_id
     m = _PRIVATE_RE.match(url)
     if m:
         chat_id = int(m.group(1))
@@ -64,18 +64,18 @@ def parse_link(url: str) -> ParsedLink | None:
                 comment_id=comment_id, is_private=True,
                 single=is_single)
         elif second is not None:
-            # /c/chat_id/msg_id (或仅 topic 场景由调用方判断)
+            # /c/chat_id/msg_id (or topic-only case determined by caller)
             return ParsedLink(
                 chat_id=-1000000000000 - chat_id,
                 msg_id=second, comment_id=comment_id,
                 is_private=True, single=is_single)
         else:
-            # /c/chat_id (纯频道链接)
+            # /c/chat_id (plain channel link)
             return ParsedLink(
                 chat_id=-1000000000000 - chat_id,
                 is_private=True, single=is_single)
 
-    # 公开频道带消息 ID: /channel/123
+    # Public channel/forum with topic & message ID: /channel/topic_id/msg_id
     m = _PUBLIC_TOPIC_MSG_RE.match(url)
     if m:
         return ParsedLink(
@@ -85,7 +85,7 @@ def parse_link(url: str) -> ParsedLink | None:
             comment_id=comment_id,
             is_private=False, single=is_single)
 
-    # 公开频道带消息 ID: /channel/123
+    # Public channel with message ID: /channel/123
     m = _PUBLIC_MSG_RE.match(url)
     if m:
         return ParsedLink(
@@ -94,7 +94,7 @@ def parse_link(url: str) -> ParsedLink | None:
             comment_id=comment_id,
             is_private=False, single=is_single)
 
-    # 公开频道纯链接: /channel
+    # Public channel plain link: /channel
     m = _PUBLIC_CHAT_RE.match(url)
     if m:
         return ParsedLink(
@@ -105,26 +105,26 @@ def parse_link(url: str) -> ParsedLink | None:
 
 
 async def resolve_chat_id(client: TelegramClient, parsed: ParsedLink) -> int | None:
-    """将 username 解析为带 -100 前缀的完整 chat_id。"""
+    """Resolve a username to a full chat_id with -100 prefix."""
     if isinstance(parsed.chat_id, int):
         return parsed.chat_id
     try:
         entity = await client.get_entity(parsed.chat_id)
-        # 频道和超级群组需要 -100 前缀
+        # Channels and supergroups require -100 prefix
         if isinstance(entity, Channel):
             full_id = -1000000000000 - entity.id
-            logger.info("解析 %s -> channel ID %s", parsed.chat_id, full_id)
+            logger.info("Resolved %s -> channel ID %s", parsed.chat_id, full_id)
             return full_id
-        logger.info("解析 %s -> ID %s", parsed.chat_id, entity.id)
+        logger.info("Resolved %s -> ID %s", parsed.chat_id, entity.id)
         return entity.id
     except Exception as e:
-        logger.warning("解析 %s 失败: %s", parsed.chat_id, e)
+        logger.warning("Failed to resolve %s: %s", parsed.chat_id, e)
         return None
 
 
 async def resolve_linked_chat(client: TelegramClient,
                               chat_id: int) -> int | None:
-    """获取频道关联的讨论群组 ID（评论区所在群）。"""
+    """Get the linked discussion group ID for a channel (where comments live)."""
     try:
         entity = await client.get_entity(chat_id)
         if not isinstance(entity, Channel) or not entity.broadcast:
@@ -133,8 +133,8 @@ async def resolve_linked_chat(client: TelegramClient,
         linked = full.full_chat.linked_chat_id
         if linked:
             full_id = -1000000000000 - linked
-            logger.info("频道 %s 的讨论群: %s", chat_id, full_id)
+            logger.info("Linked discussion group for channel %s: %s", chat_id, full_id)
             return full_id
     except Exception as e:
-        logger.warning("获取频道 %s 关联讨论群失败: %s", chat_id, e)
+        logger.warning("Failed to get linked discussion group for channel %s: %s", chat_id, e)
     return None

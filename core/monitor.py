@@ -1,4 +1,4 @@
-"""实时监控：监听源的新消息并转发到目标。"""
+"""Real-time monitor: listen for new messages from source and forward to target."""
 import asyncio
 import logging
 
@@ -6,7 +6,7 @@ from telethon import TelegramClient, events, errors
 from telethon.tl.types import MessageService
 
 from core.base_component import ForwardingComponent
-from core.message_logic import is_album_candidate
+from core.message_logic import is_album_candidate, is_allowed_media_type
 from db.database import Database
 from db import models
 
@@ -36,17 +36,17 @@ class MonitorManager(ForwardingComponent):
 
     @staticmethod
     def _match_source_topic(message, source_topic_id: int | None) -> bool:
-        """判断消息是否属于指定 source topic。
+        """Check whether the message belongs to the specified source topic.
 
-        General 话题 (id=1) 特殊处理：Telegram API 中 General 话题的消息
-        不携带 reply_to 指向话题 1，行为与普通群消息一致。因此判断逻辑为
-        "不属于任何其他话题的消息即属于 General 话题"。
+        General topic (id=1) special handling: in the Telegram API, messages in the
+        General topic do not carry a reply_to pointing to topic 1 (same as regular
+        group messages). So any message not belonging to another topic belongs to General.
         """
         if not source_topic_id:
             return True
         reply_to = getattr(message, "reply_to", None)
         if source_topic_id == 1:
-            # General 话题：无 reply_to 或 reply_to 不指向其他话题
+            # General topic: no reply_to, or reply_to does not point to another topic
             if not reply_to:
                 return True
             top_id = getattr(reply_to, "reply_to_top_id", None)
@@ -91,7 +91,7 @@ class MonitorManager(ForwardingComponent):
         )
         if restricted:
             logger.info(
-                "监控 #%s 相册受限 grouped_id=%s field=%s",
+                "Monitor #%s album restricted grouped_id=%s field=%s",
                 task_id, grouped_id, restricted_field
             )
             await self.forwarder.send_fail_marker(
@@ -99,12 +99,12 @@ class MonitorManager(ForwardingComponent):
                 msg_id=msg_ids[0],
                 target_chat_id=target_chat_id,
                 topic_id=target_topic_id,
-                reason=f"受限: {restricted_field}",
+                reason=f"Restricted: {restricted_field}",
                 userbot=ub,
             )
             return
 
-        logger.info("监控 #%s 聚合相册 grouped_id=%s 条数=%s",
+        logger.info("Monitor #%s flushing album grouped_id=%s count=%s",
                     task_id, grouped_id, len(msg_ids))
         target_msg_ids = await self.forwarder.forward_album(
             source_chat_id, msg_ids, target_chat_id, mode, target_topic_id,
@@ -117,18 +117,21 @@ class MonitorManager(ForwardingComponent):
                             source_topic_id: int | None = None,
                             target_topic_id: int | None = None,
                             userbot: TelegramClient | None = None):
-        """启动一个监控任务。"""
+        """Start a monitor task."""
         active_userbot = await self.get_active_userbot(source_chat_id, userbot)
 
         async def handler(event):
-            # 跳过系统消息
+            # Skip service messages
             if isinstance(event.message, MessageService):
                 return
-            # 如果指定了 topic，只处理该 topic 的消息
+            # If a topic is specified, only handle messages in that topic
             if not self._match_source_topic(event.message, source_topic_id):
                 return
+            allowed_types = (self.config or {}).get("forward_filter", {}).get("allowed_types")
+            if allowed_types and not is_allowed_media_type(event.message, allowed_types):
+                return
 
-            logger.info("监控 #%s 收到新消息: chat=%s msg=%s",
+            logger.info("Monitor #%s received new message: chat=%s msg=%s",
                         task_id, source_chat_id, event.message.id)
             try:
                 restricted, restricted_field = await self.forwarder.detect_restriction(
@@ -136,7 +139,7 @@ class MonitorManager(ForwardingComponent):
                 )
                 if restricted:
                     logger.info(
-                        "监控 #%s 受限消息 msg=%s field=%s",
+                        "Monitor #%s restricted message msg=%s field=%s",
                         task_id, event.message.id, restricted_field
                     )
                     await self.forwarder.send_fail_marker(
@@ -144,7 +147,7 @@ class MonitorManager(ForwardingComponent):
                         msg_id=event.message.id,
                         target_chat_id=target_chat_id,
                         topic_id=target_topic_id,
-                        reason=f"受限: {restricted_field}",
+                        reason=f"Restricted: {restricted_field}",
                         userbot=active_userbot,
                     )
                     return
@@ -179,25 +182,25 @@ class MonitorManager(ForwardingComponent):
                     target_chat_id, mode, target_topic_id,
                     userbot=active_userbot)
             except (errors.ChannelPrivateError, errors.ChatAdminRequiredError) as e:
-                logger.error("监控 #%s 源不可访问: %s，标记为失败", task_id, type(e).__name__)
+                logger.error("Monitor #%s source inaccessible: %s, marking failed", task_id, type(e).__name__)
                 await models.update_task_status(self.db, task_id, "failed")
                 self._handlers.pop(task_id, None)
                 active_userbot.remove_event_handler(handler)
                 try:
                     await self.bot.send_message(
                         target_chat_id,
-                        f"❌ 监控任务 #{task_id} 已失败: 源不可访问（可能已变为私有或被封禁）",
+                        f"❌ Monitor task #{task_id} failed: source inaccessible (may have become private or been banned)",
                         reply_to=target_topic_id if target_topic_id else None)
                 except Exception:
                     pass
             except Exception as e:
-                logger.warning("监控 #%s 转发异常: %s", task_id, e)
+                logger.warning("Monitor #%s forwarding error: %s", task_id, e)
 
         active_userbot.add_event_handler(
             handler, events.NewMessage(chats=source_chat_id))
         self._handlers[task_id] = (handler, active_userbot)
         phone = getattr(active_userbot, "_phone", "default")
-        logger.info("监控任务 #%s 已注册在 UserBot [%s]: source=%s topic=%s",
+        logger.info("Monitor task #%s registered on UserBot [%s]: source=%s topic=%s",
                     task_id, phone, source_chat_id, source_topic_id)
 
     async def stop_monitor(self, task_id: int):
@@ -214,10 +217,10 @@ class MonitorManager(ForwardingComponent):
             if flush_task and not flush_task.done():
                 flush_task.cancel()
         await models.update_task_status(self.db, task_id, "paused")
-        logger.info("监控任务 #%s 已停止", task_id)
+        logger.info("Monitor task #%s stopped", task_id)
 
     async def restore_tasks(self):
-        """启动时恢复之前运行中的 monitor 任务。"""
+        """Restore previously running monitor tasks on startup."""
         tasks = await models.get_tasks_by_status(self.db, "running")
         restored = 0
         for t in tasks:
@@ -227,5 +230,5 @@ class MonitorManager(ForwardingComponent):
                     t["mode"], t["source_topic_id"], t["target_topic_id"])
                 restored += 1
         if restored:
-            logger.info("已恢复 %d 个监控任务", restored)
+            logger.info("Restored %d monitor task(s)", restored)
 

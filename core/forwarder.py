@@ -1,4 +1,4 @@
-"""转发引擎：智能降级策略，选择最小成本的转发方式。"""
+"""Forwarding engine: smart fallback strategies to choose the lowest-cost forwarding method."""
 import asyncio
 import logging
 import random
@@ -14,6 +14,7 @@ from core.message_logic import (
     is_chat_globally_restricted,
     is_file_media,
     normalize_messages,
+    resolve_caption,
 )
 from core.media_transfer import MediaTransferHelper
 from core.rate_limiter import RateLimiter
@@ -48,6 +49,11 @@ class Forwarder:
         if self.fast_upload_connections is not None:
             self.fast_upload_connections = int(self.fast_upload_connections)
         self.fast_transfer_min_size_mb = int(transfer_cfg.get("fast_transfer_min_size_mb", 10))
+
+        filter_cfg = (config or {}).get("forward_filter", {})
+        self.caption_mode = str(filter_cfg.get("caption_mode", "original")).strip().lower()
+        self.custom_caption = str(filter_cfg.get("custom_caption", "") or "")
+
         self.media = MediaTransferHelper(
             bot=self.bot,
             userbot=self.userbot,
@@ -58,15 +64,20 @@ class Forwarder:
             fast_transfer_min_size_mb=self.fast_transfer_min_size_mb,
             fast_download_connections=self.fast_download_connections,
             fast_upload_connections=self.fast_upload_connections,
+            caption_mode=self.caption_mode,
+            custom_caption=self.custom_caption,
         )
+
+    def _format_caption(self, original_text: str | None) -> str:
+        return resolve_caption(original_text, self.caption_mode, self.custom_caption)
 
     @staticmethod
     def _select_best_alt_video(msg_or_media):
-        """从文档对象的 alt_documents 中提取最高清晰度的 MP4 视频切片。
+        """Extract the highest-resolution MP4 video stream from alt_documents.
 
-        排除 m3u8 播放列表与 storyboard；
-        排序规则：分辨率高度 h 降序；同分辨率下优先 H.264 编码（全设备兼容性最佳）。
-        返回: (best_doc, res_str, codec_str) 或 None
+        Excludes m3u8 playlists and storyboards;
+        Sorted by height h descending, preferring H.264 codec for best cross-device compatibility.
+        Returns: (best_doc, res_str, codec_str) or None
         """
         if not msg_or_media:
             return None
@@ -95,26 +106,26 @@ class Forwarder:
         if not candidates:
             return None
 
-        # 优先 h 降序，其次 is_h264 降序
+        # Prefer height descending, then is_h264 descending
         candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
         best_h, best_is_h264, best_w, best_codec, best_alt = candidates[0]
         res_str = f"{best_w}x{best_h}" if best_w else f"{best_h}p"
-        codec_str = best_codec or "未知编码"
+        codec_str = best_codec or "unknown codec"
         return best_alt, res_str, codec_str
 
     async def _forward_messages_drop_author(
         self, target_chat_id: int, msg_ids: int | list[int],
         source_ref, topic_id: int | None = None
     ):
-        """原生无痕转发 (drop_author=True)，保留 100% 画质切片。
-        若带有 topic_id 且发往超级群，注入 top_msg_id 确保落在指定论坛话题。
+        """Native author-less forward (drop_author=True), preserving 100% of quality streams.
+        If topic_id is provided for a supergroup, inject top_msg_id to land in the target forum topic.
         """
         is_single = isinstance(msg_ids, int)
         ids_list = [msg_ids] if is_single else list(msg_ids)
         if not ids_list:
             return None
 
-        # 无 topic_id 或目标是私聊，直接用 Telethon 官方 forward_messages
+        # No topic_id or target is private chat: use Telethon's forward_messages directly
         if not topic_id or target_chat_id > 0:
             result = await self.bot.forward_messages(
                 target_chat_id, ids_list if not is_single else ids_list[0],
@@ -122,7 +133,7 @@ class Forwarder:
             )
             return result
 
-        # 带有 topic_id 的超级群：使用 MTProto 底层 ForwardMessagesRequest 携带 top_msg_id
+        # Supergroup with topic_id: use raw MTProto ForwardMessagesRequest with top_msg_id
         try:
             to_peer = await self.bot.get_input_entity(target_chat_id)
             from_peer = await self.bot.get_input_entity(source_ref)
@@ -145,7 +156,7 @@ class Forwarder:
                 return sent_msgs[0] if sent_msgs else None
             return sent_msgs
         except Exception as e:
-            logger.warning("带 topic_id 底层原生转发异常(%s: %s)，回退普通 forward_messages",
+            logger.warning("Native forward with topic_id failed (%s: %s), falling back to standard forward_messages",
                            type(e).__name__, e)
             result = await self.bot.forward_messages(
                 target_chat_id, ids_list if not is_single else ids_list[0],
@@ -159,8 +170,8 @@ class Forwarder:
                               caller: str = "monitor",
                               userbot: TelegramClient | None = None) -> int | None:
         """
-        转发单条消息，返回目标消息 ID。失败返回 None。
-        降级链：Bot直接转发 → UserBot读+Bot写 → UserBot下载+Bot上传 → 发失败标记
+        Forward a single message and return target message ID, or None on failure.
+        Fallback chain: Bot direct -> UserBot read + Bot write -> UserBot download + Bot upload -> fail marker
         """
         result = await self._run_message_strategies(
             source_chat_id, msg_id, target_chat_id, mode, target_topic_id,
@@ -169,13 +180,13 @@ class Forwarder:
         if result is not None:
             return result
 
-        # 策略4: 发送失败标记（私聊环境跳过，避免向用户推送垃圾标记）
+        # Strategy 4: send fail marker (skip in private chats to avoid spamming users)
         is_private = (caller == "private") or (target_chat_id > 0)
         if is_private:
-            logger.warning("msg=%s 所有策略失败，私聊环境跳过发送 #fail2forward 标记", msg_id)
+            logger.warning("msg=%s all strategies failed; skipping #fail2forward marker in private chat", msg_id)
             return None
 
-        logger.warning("msg=%s 所有策略失败，发送 #fail2forward 标记", msg_id)
+        logger.warning("msg=%s all strategies failed; sending #fail2forward marker", msg_id)
         return await self.send_fail_marker(
             source_chat_id, msg_id, target_chat_id, target_topic_id, userbot=userbot
         )
@@ -186,7 +197,7 @@ class Forwarder:
         msg_id: int | None = None,
         userbot: TelegramClient | None = None,
     ) -> tuple[bool, str]:
-        """硬封禁并集：message.restriction_reason.platform=all 或 chat级全平台封禁。"""
+        """Hard restriction union: message.restriction_reason.platform=all or chat-level global restriction."""
         ub = userbot or self.userbot
         chat_globally_restricted = False
         try:
@@ -216,8 +227,8 @@ class Forwarder:
                             caller: str = "monitor",
                             userbot: TelegramClient | None = None) -> list[int]:
         """
-        转发相册（grouped media），尽量保持为同一组发送。
-        失败时降级为逐条转发。
+        Forward an album (grouped media), keeping items grouped if possible.
+        Falls back to forwarding one by one on failure.
         """
         if not msg_ids:
             return []
@@ -246,17 +257,17 @@ class Forwarder:
                                       userbot: TelegramClient | None = None) -> int | None:
         await self.rl.wait()
         strategies = [
-            ("策略1(Bot直接)", self._try_bot_direct,
+            ("Strategy 1 (Bot direct)", self._try_bot_direct,
              (source_chat_id, msg_id, target_chat_id, mode, target_topic_id, caller)),
-            ("策略2(UserBot读+Bot写)", self._try_userbot_read_bot_forward,
+            ("Strategy 2 (UserBot read + Bot write)", self._try_userbot_read_bot_forward,
              (source_chat_id, msg_id, target_chat_id, mode, target_topic_id, caller, userbot)),
-            ("策略3(下载+上传)", self._try_userbot_download_bot_upload,
+            ("Strategy 3 (Download + Upload)", self._try_userbot_download_bot_upload,
              (source_chat_id, msg_id, target_chat_id, target_topic_id, userbot)),
         ]
         for strategy_name, strategy_func, args in strategies:
             result = await strategy_func(*args)
             if result is not None:
-                logger.info("msg=%s %s成功 -> target_msg=%s", msg_id, strategy_name, result)
+                logger.info("msg=%s %s succeeded -> target_msg=%s", msg_id, strategy_name, result)
                 return result
         return None
 
@@ -267,17 +278,17 @@ class Forwarder:
                                     userbot: TelegramClient | None = None) -> list[int]:
         await self.rl.wait()
         strategies = [
-            ("策略1(Bot直接)", self._try_bot_direct_album,
+            ("Strategy 1 (Bot direct)", self._try_bot_direct_album,
              (source_chat_id, msg_ids, target_chat_id, mode, target_topic_id, caller)),
-            ("策略2(UserBot读+Bot写)", self._try_userbot_read_bot_forward_album,
+            ("Strategy 2 (UserBot read + Bot write)", self._try_userbot_read_bot_forward_album,
              (source_chat_id, msg_ids, target_chat_id, mode, target_topic_id, caller, userbot)),
-            ("策略3(下载+上传)", self._try_userbot_download_bot_upload_album,
+            ("Strategy 3 (Download + Upload)", self._try_userbot_download_bot_upload_album,
              (source_chat_id, msg_ids, target_chat_id, target_topic_id, userbot)),
         ]
         for strategy_name, strategy_func, args in strategies:
             result = await strategy_func(*args)
             if result:
-                logger.info("album=%s %s成功 -> target_msgs=%s", msg_ids, strategy_name, result)
+                logger.info("album=%s %s succeeded -> target_msgs=%s", msg_ids, strategy_name, result)
                 return result
         return []
 
@@ -285,7 +296,7 @@ class Forwarder:
                               target_chat_id, mode, topic_id,
                               caller: str = "monitor") -> int | None:
         is_private = (caller == "private") or (target_chat_id > 0)
-        logger.info("策略1: msg=%s 收到调用 caller=%s is_private=%s chat=%s mode=%s",
+        logger.info("Strategy 1: msg=%s called caller=%s is_private=%s chat=%s mode=%s",
                     msg_id, caller, is_private, source_chat_id, mode)
         try:
             source_ref = await self._resolve_source_for_bot(source_chat_id)
@@ -295,8 +306,9 @@ class Forwarder:
                 return result.id if result else None
 
             # mode == "copy":
-            # 1. 优先尝试未受限频道原生无痕转发 (drop_author=True)，所有 caller 均生效 [保留全套切片与 HLS]
-            can_drop_author = True
+            # 1. Try native author-less forward (drop_author=True) for unrestricted channels [preserves all streams & HLS]
+            # Note: native drop_author forward keeps original caption, so skip it when stripping/customizing captions.
+            can_drop_author = self.caption_mode == "original"
             try:
                 source_entity = await self.bot.get_entity(source_ref)
                 if getattr(source_entity, "noforwards", False):
@@ -306,27 +318,27 @@ class Forwarder:
 
             if can_drop_author:
                 try:
-                    logger.info("策略1: msg=%s 命中未受限频道，执行无痕原生转发(drop_author=True caller=%s) [保留原生全套画质切片]",
+                    logger.info("Strategy 1: msg=%s unrestricted channel, using native drop_author forward (caller=%s)",
                                 msg_id, caller)
                     result = await self._forward_messages_drop_author(
                         target_chat_id, msg_id, source_ref, topic_id=topic_id)
                     res_id = getattr(result, "id", None)
                     if res_id:
-                        logger.info("策略1: msg=%s 无痕原生转发成功 -> target_msg=%s (全套画质切片保留 caller=%s)",
+                        logger.info("Strategy 1: msg=%s native drop_author forward succeeded -> target_msg=%s (caller=%s)",
                                     msg_id, res_id, caller)
                         return res_id
                 except errors.ChatForwardsRestrictedError:
-                    logger.info("策略1: msg=%s 转发受限(ChatForwardsRestrictedError)，转入受限处理流程", msg_id)
+                    logger.info("Strategy 1: msg=%s forwarding restricted (ChatForwardsRestrictedError), switching to restricted flow", msg_id)
                 except Exception as e:
-                    logger.info("策略1: msg=%s 无痕转发异常(%s: %s)，转入受限处理流程", msg_id, type(e).__name__, e)
+                    logger.info("Strategy 1: msg=%s native drop_author forward error (%s: %s), switching to restricted flow", msg_id, type(e).__name__, e)
 
-            # 2. 受限或无痕转发失败：获取源消息
+            # 2. Restricted or native forward failed: fetch source message
             msg = await self._get_single_message_for_bot(source_chat_id, source_ref, msg_id)
             if not msg:
-                logger.info("策略1: msg=%s Bot 无法获取消息", msg_id)
+                logger.info("Strategy 1: msg=%s Bot unable to fetch message", msg_id)
                 return None
 
-            # 私聊特化逻辑：>300MB 视频切片提取（带体积反超熔断保护）
+            # Private chat optimization: >300MB video alt stream extraction (with size-overflow guard)
             if is_private:
                 doc = getattr(getattr(msg, "media", None), "document", None)
                 sz_bytes = getattr(doc, "size", 0)
@@ -337,56 +349,56 @@ class Forwarder:
                         best_alt, res_str, codec_str = alt_res
                         alt_sz_bytes = getattr(best_alt, "size", 0)
                         alt_sz_mb = alt_sz_bytes / 1024 / 1024
-                        # 检查切片体积是否反超母文件 (需求 2)
+                        # Check if alt stream is larger than original file
                         if alt_sz_bytes > sz_bytes:
                             logger.info(
-                                "策略1[私聊]: msg=%s 切片大小(%.1fMB) > 母文件大小(%.1fMB) -> 【放弃切片: 体积反超母文件】，回退发送原母文件",
+                                "Strategy 1 [private]: msg=%s alt stream (%.1fMB) > original (%.1fMB) -> [skipped alt stream], falling back to original",
                                 msg_id, alt_sz_mb, sz_mb
                             )
                         else:
                             logger.info(
-                                "策略1[私聊]: msg=%s 命中>300MB大文件规则 (母文件=%.1fMB) -> 【已选择切片】(清晰度=%s, 编码=%s, 切片大小=%.1fMB, id=%s)",
+                                "Strategy 1 [private]: msg=%s matched >300MB rule (original=%.1fMB) -> [selected alt stream] (%s, %s, %.1fMB, id=%s)",
                                 msg_id, sz_mb, res_str, codec_str, alt_sz_mb, best_alt.id
                             )
                             result = await self.bot.send_file(
                                 target_chat_id, best_alt,
-                                caption=msg.text or "",
+                                caption=self._format_caption(msg.text),
                                 supports_streaming=True,
                                 **self._reply_kwargs(topic_id)
                             )
                             return result.id if result else None
                     else:
                         logger.info(
-                            "策略1[私聊]: msg=%s 文件大小=%.1fMB > 300MB -> 【未选择切片: 无可用MP4切片】，回退常规复制母文件",
+                            "Strategy 1 [private]: msg=%s size=%.1fMB > 300MB -> [no alt MP4 stream], falling back to regular copy",
                             msg_id, sz_mb
                         )
                 elif doc:
                     logger.info(
-                        "策略1[私聊]: msg=%s 文件大小=%.1fMB <= 300MB -> 【未选择切片: 体积未超限】，走常规复制母文件",
+                        "Strategy 1 [private]: msg=%s size=%.1fMB <= 300MB -> [within limit], using regular copy",
                         msg_id, sz_mb
                     )
 
-            # 常规复制（非私聊或切片放弃/回退）
+            # Regular copy (non-private or alt stream skipped/fallback)
             result = await self._copy_message(self.bot, msg, target_chat_id, topic_id)
             return result.id if result else None
         except (errors.ChatForwardsRestrictedError,
                 errors.ChannelPrivateError,
                 errors.ChatAdminRequiredError) as e:
-            logger.info("策略1: msg=%s Bot 无权限: %s", msg_id, type(e).__name__)
+            logger.info("Strategy 1: msg=%s Bot lacks permission: %s", msg_id, type(e).__name__)
             return None
         except errors.FloodWaitError as e:
             return await self._handle_flood(e, self._try_bot_direct,
                                             source_chat_id, msg_id,
                                             target_chat_id, mode, topic_id, caller)
         except Exception as e:
-            logger.warning("策略1: msg=%s Bot 异常: %s", msg_id, e)
+            logger.warning("Strategy 1: msg=%s Bot error: %s", msg_id, e)
             return None
 
     async def _try_bot_direct_album(self, source_chat_id, msg_ids,
                                     target_chat_id, mode, topic_id,
                                     caller: str = "monitor") -> list[int]:
         is_private = (caller == "private") or (target_chat_id > 0)
-        logger.info("策略1相册: msgs=%s 收到调用 caller=%s is_private=%s chat=%s mode=%s",
+        logger.info("Strategy 1 album: msgs=%s called caller=%s is_private=%s chat=%s mode=%s",
                     msg_ids, caller, is_private, source_chat_id, mode)
         try:
             source_ref = await self._resolve_source_for_bot(source_chat_id)
@@ -396,8 +408,8 @@ class Forwarder:
                 return self._extract_result_ids(result)
 
             # mode == "copy":
-            # 1. 优先尝试未受限频道原生无痕相册转发 (drop_author=True)，所有 caller 均生效
-            can_drop_author = True
+            # 1. Try native author-less album forward (drop_author=True) for unrestricted channels
+            can_drop_author = self.caption_mode == "original"
             try:
                 source_entity = await self.bot.get_entity(source_ref)
                 if getattr(source_entity, "noforwards", False):
@@ -407,25 +419,25 @@ class Forwarder:
 
             if can_drop_author:
                 try:
-                    logger.info("策略1相册: msgs=%s 命中未受限频道，执行无痕原生相册转发(drop_author=True caller=%s)",
+                    logger.info("Strategy 1 album: msgs=%s unrestricted channel, using native drop_author album forward (caller=%s)",
                                 msg_ids, caller)
                     result = await self._forward_messages_drop_author(
                         target_chat_id, msg_ids, source_ref, topic_id=topic_id)
                     res_ids = self._extract_result_ids(result)
                     if res_ids:
-                        logger.info("策略1相册: msgs=%s 无痕原生相册转发成功 -> target_msgs=%s (caller=%s)",
+                        logger.info("Strategy 1 album: msgs=%s native drop_author album forward succeeded -> target_msgs=%s (caller=%s)",
                                     msg_ids, res_ids, caller)
                         return res_ids
                 except errors.ChatForwardsRestrictedError:
-                    logger.info("策略1相册: msgs=%s 转发受限，转入受限处理流程", msg_ids)
+                    logger.info("Strategy 1 album: msgs=%s forwarding restricted, switching to restricted flow", msg_ids)
                 except Exception as e:
-                    logger.info("策略1相册: msgs=%s 无痕相册转发异常(%s: %s)，转入受限处理流程",
+                    logger.info("Strategy 1 album: msgs=%s native drop_author album forward error (%s: %s), switching to restricted flow",
                                 msg_ids, type(e).__name__, e)
 
-            # 2. 受限或无痕转发失败：获取消息列表
+            # 2. Restricted or native forward failed: fetch message list
             msgs = await self._get_message_list_for_bot(source_chat_id, source_ref, msg_ids)
             if not msgs:
-                logger.info("策略1相册: Bot 无法获取消息 %s", msg_ids)
+                logger.info("Strategy 1 album: Bot unable to fetch messages %s", msg_ids)
                 return []
 
             if is_private:
@@ -441,20 +453,20 @@ class Forwarder:
                             alt_sz_mb = alt_sz_bytes / 1024 / 1024
                             if alt_sz_bytes > sz_bytes:
                                 logger.info(
-                                    "策略1相册[私聊]: 子消息 msg=%s 切片大小(%.1fMB) > 母文件大小(%.1fMB) -> 【放弃切片: 体积反超母文件】，保留原母文件",
+                                    "Strategy 1 album [private]: item msg=%s alt stream (%.1fMB) > original (%.1fMB) -> [skipped alt stream]",
                                     m.id, alt_sz_mb, sz_mb
                                 )
                             else:
                                 logger.info(
-                                    "策略1相册[私聊]: 子消息 msg=%s (%.1fMB) 命中>300MB规则 -> 【已选择切片】(%s, %s, %.1fMB, id=%s)",
+                                    "Strategy 1 album [private]: item msg=%s (%.1fMB) matched >300MB -> [selected alt stream] (%s, %s, %.1fMB, id=%s)",
                                     m.id, sz_mb, res_str, codec_str, alt_sz_mb, best_alt.id
                                 )
                                 m.media = MessageMediaDocument(document=best_alt)
                         else:
-                            logger.info("策略1相册[私聊]: 子消息 msg=%s (%.1fMB) -> 【未选择切片: 无可用MP4切片】",
+                            logger.info("Strategy 1 album [private]: item msg=%s (%.1fMB) -> [no alt MP4 stream]",
                                         m.id, sz_mb)
                     elif doc:
-                        logger.info("策略1相册[私聊]: 子消息 msg=%s (%.1fMB) -> 【未选择切片: 体积未超限】",
+                        logger.info("Strategy 1 album [private]: item msg=%s (%.1fMB) -> [within limit]",
                                     m.id, sz_mb)
 
             result = await self._copy_album(self.bot, msgs, target_chat_id, topic_id)
@@ -462,14 +474,14 @@ class Forwarder:
         except (errors.ChatForwardsRestrictedError,
                 errors.ChannelPrivateError,
                 errors.ChatAdminRequiredError) as e:
-            logger.info("策略1相册: Bot 无权限: %s", type(e).__name__)
+            logger.info("Strategy 1 album: Bot lacks permission: %s", type(e).__name__)
             return []
         except errors.FloodWaitError as e:
             return await self._handle_flood(
                 e, self._try_bot_direct_album,
                 source_chat_id, msg_ids, target_chat_id, mode, topic_id, caller)
         except Exception as e:
-            logger.warning("策略1相册: Bot 异常: %s", e)
+            logger.warning("Strategy 1 album: Bot error: %s", e)
             return []
 
     async def _try_userbot_read_bot_forward(self, source_chat_id, msg_id,
@@ -480,24 +492,31 @@ class Forwarder:
         try:
             msg = await self._get_single_message(ub, source_chat_id, msg_id)
             if not msg:
-                logger.info("策略2: msg=%s UserBot 无法获取消息", msg_id)
+                logger.info("Strategy 2: msg=%s UserBot unable to fetch message", msg_id)
                 return None
             if mode == "forward":
                 result = await ub.forward_messages(
                     target_chat_id, msg_id, source_chat_id)
             else:
-                result = await self._copy_message(
-                    self.bot, msg, target_chat_id, topic_id)
+                try:
+                    result = await self._copy_message(
+                        self.bot, msg, target_chat_id, topic_id)
+                except Exception as bot_err:
+                    # Bot cannot reuse UserBot's private file_reference; try UserBot server-side copy if it can post to target
+                    logger.info("Strategy 2: msg=%s Bot copy failed (%s), trying UserBot server-side copy",
+                                msg_id, type(bot_err).__name__)
+                    result = await self._copy_message(
+                        ub, msg, target_chat_id, topic_id)
             return result.id if result else None
         except errors.ChatForwardsRestrictedError:
-            logger.info("策略2: msg=%s 转发受限", msg_id)
+            logger.info("Strategy 2: msg=%s forwarding restricted", msg_id)
             return None
         except errors.FloodWaitError as e:
             return await self._handle_flood(e, self._try_userbot_read_bot_forward,
                                             source_chat_id, msg_id,
                                             target_chat_id, mode, topic_id, caller, ub)
         except Exception as e:
-            logger.warning("策略2: msg=%s 异常: %s", msg_id, e)
+            logger.warning("Strategy 2: msg=%s error: %s", msg_id, e)
             return None
 
     async def _try_userbot_read_bot_forward_album(self, source_chat_id, msg_ids,
@@ -508,23 +527,28 @@ class Forwarder:
         try:
             msgs = await self._get_message_list(ub, source_chat_id, msg_ids)
             if not msgs:
-                logger.info("策略2相册: UserBot 无法获取消息 %s", msg_ids)
+                logger.info("Strategy 2 album: UserBot unable to fetch messages %s", msg_ids)
                 return []
             if mode == "forward":
                 result = await ub.forward_messages(
                     target_chat_id, msg_ids, source_chat_id)
             else:
-                result = await self._copy_album(self.bot, msgs, target_chat_id, topic_id)
+                try:
+                    result = await self._copy_album(self.bot, msgs, target_chat_id, topic_id)
+                except Exception as bot_err:
+                    logger.info("Strategy 2 album: Bot copy failed (%s), trying UserBot server-side copy",
+                                type(bot_err).__name__)
+                    result = await self._copy_album(ub, msgs, target_chat_id, topic_id)
             return self._extract_result_ids(result)
         except errors.ChatForwardsRestrictedError:
-            logger.info("策略2相册: 转发受限")
+            logger.info("Strategy 2 album: forwarding restricted")
             return []
         except errors.FloodWaitError as e:
             return await self._handle_flood(
                 e, self._try_userbot_read_bot_forward_album,
                 source_chat_id, msg_ids, target_chat_id, mode, topic_id, caller, ub)
         except Exception as e:
-            logger.warning("策略2相册: 异常: %s", e)
+            logger.warning("Strategy 2 album: error: %s", e)
             return []
 
     async def _try_userbot_download_bot_upload(self, source_chat_id, msg_id,
@@ -534,7 +558,7 @@ class Forwarder:
         try:
             msg = await self._get_single_message(ub, source_chat_id, msg_id)
             if not msg:
-                logger.info("策略3: msg=%s UserBot 无法获取消息", msg_id)
+                logger.info("Strategy 3: msg=%s UserBot unable to fetch message", msg_id)
                 return None
 
             reply_to = self._reply_to(topic_id)
@@ -552,20 +576,20 @@ class Forwarder:
                         )
                         return result.id if result else None
                     else:
-                        logger.warning("策略3: msg=%s 媒体下载失败", msg_id)
+                        logger.warning("Strategy 3: msg=%s media download failed", msg_id)
             elif msg.text:
                 result = await self.bot.send_message(
                     target_chat_id, msg.text, reply_to=reply_to)
                 return result.id if result else None
             else:
-                logger.info("策略3: msg=%s 消息无文本也无媒体", msg_id)
+                logger.info("Strategy 3: msg=%s message has neither text nor media", msg_id)
             return None
         except errors.FloodWaitError as e:
             return await self._handle_flood(e, self._try_userbot_download_bot_upload,
                                             source_chat_id, msg_id,
                                             target_chat_id, topic_id, ub)
         except Exception as e:
-            logger.warning("策略3: msg=%s 异常: %s", msg_id, e)
+            logger.warning("Strategy 3: msg=%s error: %s", msg_id, e)
             return None
 
     async def _try_userbot_download_bot_upload_album(self, source_chat_id, msg_ids,
@@ -575,23 +599,23 @@ class Forwarder:
         try:
             msgs = await self._get_message_list(ub, source_chat_id, msg_ids)
             if not msgs:
-                logger.info("策略3相册: UserBot 无法获取消息 %s", msg_ids)
+                logger.info("Strategy 3 album: UserBot unable to fetch messages %s", msg_ids)
                 return []
 
             reply_to = self._reply_to(topic_id)
             media_msgs = [m for m in msgs if is_file_media(m)]
             if not media_msgs:
-                logger.info("策略3相册: 无可下载媒体")
+                logger.info("Strategy 3 album: no downloadable media")
                 return []
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 ok_items = await self._download_album_media(media_msgs, tmpdir, userbot=ub)
                 if not ok_items:
-                    logger.warning("策略3相册: 媒体下载失败")
+                    logger.warning("Strategy 3 album: media download failed")
                     return []
 
                 ordered_items = sorted(ok_items, key=lambda item: item[0])
-                captions = [m.text or "" for _, m, _, _ in ordered_items]
+                captions = [self._format_caption(m.text) for _, m, _, _ in ordered_items]
 
                 files = []
                 for _, message, path, thumb_path in ordered_items:
@@ -601,7 +625,7 @@ class Forwarder:
                     files.append(item)
 
                 has_video = any(self.media.is_video_message(m) for m in media_msgs)
-                logger.info("策略3相册上传: 待发 %d 个文件, has_video=%s supports_streaming=%s",
+                logger.info("Strategy 3 album upload: %d file(s), has_video=%s supports_streaming=%s",
                             len(files), has_video, has_video)
                 result = await self.media.send_file_with_compat(
                     target_chat_id,
@@ -617,12 +641,12 @@ class Forwarder:
                 e, self._try_userbot_download_bot_upload_album,
                 source_chat_id, msg_ids, target_chat_id, topic_id, ub)
         except Exception as e:
-            logger.warning("策略3相册: 异常: %s", e)
+            logger.warning("Strategy 3 album: error: %s", e)
             return []
 
     async def build_source_link(self, source_chat_id: int, msg_id: int,
                                 userbot: TelegramClient | None = None) -> str:
-        """构造源消息链接（公开或私有）。"""
+        """Build source message link (public or private)."""
         ub = userbot or self.userbot
         try:
             entity = await ub.get_entity(source_chat_id)
@@ -645,14 +669,14 @@ class Forwarder:
     ) -> int | None:
         try:
             link = await self.build_source_link(source_chat_id, msg_id, userbot=userbot)
-            reason_suffix = f"（{reason}）" if reason else ""
-            text = f"⚠️ 无法转发的消息{reason_suffix}: {link}\n#fail2forward"
+            reason_suffix = f" ({reason})" if reason else ""
+            text = f"⚠️ Failed to forward message{reason_suffix}: {link}\n#fail2forward"
             result = await self.bot.send_message(
                 target_chat_id, text,
                 reply_to=topic_id if topic_id else None)
             return result.id if result else None
         except Exception as e:
-            logger.error("发送失败标记异常: msg=%s err=%s", msg_id, e)
+            logger.error("Failed to send fail marker: msg=%s err=%s", msg_id, e)
             return None
 
     async def _download_album_media(self, media_msgs: list[Message], tmpdir: str,
@@ -666,10 +690,10 @@ class Forwarder:
                 and file_size >= self.media.fast_transfer_min_size_mb * 1024 * 1024
             )
             if is_large:
-                # 大文件由 MediaTransferHelper 的 _large_download_lock 严格互斥，独占并发连接
+                # Large files are serialized by MediaTransferHelper's _large_download_lock for dedicated concurrent connections
                 path = await self.media.download_media_to_path(message, tmpdir, userbot=userbot)
             else:
-                # 小文件（如图片）通过 sem 保持并发轻量单连接下载
+                # Small files (e.g. photos) use sem for lightweight concurrent single-connection downloads
                 async with sem:
                     path = await self.media.download_media_to_path(message, tmpdir, userbot=userbot)
 
@@ -689,7 +713,7 @@ class Forwarder:
         ok_items: list[tuple[int, Message, str, str | None]] = []
         for item in downloaded:
             if isinstance(item, Exception):
-                logger.warning("策略3相册: 并发下载异常: %s", item)
+                logger.warning("Strategy 3 album: concurrent download error: %s", item)
                 continue
             index, message, path, thumb_path = item
             if path:
@@ -717,11 +741,11 @@ class Forwarder:
                 attrs = self.media.get_document_attributes(msg)
                 if attrs:
                     send_kwargs["attributes"] = attrs
-            logger.info("单条消息复制: msg=%s has_video=%s supports_streaming=%s",
+            logger.info("Single message copy: msg=%s has_video=%s supports_streaming=%s",
                         msg.id, is_video, bool(send_kwargs.get("supports_streaming")))
             return await client.send_file(
                 target_chat_id, msg.media,
-                caption=msg.text or "",
+                caption=self._format_caption(msg.text),
                 reply_to=reply_to,
                 **send_kwargs)
         elif msg.text:
@@ -750,17 +774,17 @@ class Forwarder:
                 attrs = self.media.get_document_attributes(m)
                 if attrs:
                     send_kwargs["attributes"] = attrs
-            logger.info("相册单条复制: msg=%s has_video=%s supports_streaming=%s",
+            logger.info("Album single copy: msg=%s has_video=%s supports_streaming=%s",
                         m.id, is_video, bool(send_kwargs.get("supports_streaming")))
             return await client.send_file(
-                target_chat_id, m.media, caption=m.text or "", reply_to=reply_to, **send_kwargs)
+                target_chat_id, m.media, caption=self._format_caption(m.text), reply_to=reply_to, **send_kwargs)
 
         files = [m.media for m in media_msgs]
-        captions = [m.text or "" for m in media_msgs]
+        captions = [self._format_caption(m.text) for m in media_msgs]
         send_kwargs = {}
         if has_video:
             send_kwargs["supports_streaming"] = True
-        logger.info("相册多条复制: count=%d has_video=%s supports_streaming=%s",
+        logger.info("Album multi copy: count=%d has_video=%s supports_streaming=%s",
                     len(media_msgs), has_video, bool(send_kwargs.get("supports_streaming")))
         return await client.send_file(
             target_chat_id, files, caption=captions, reply_to=reply_to, **send_kwargs)
@@ -779,9 +803,9 @@ class Forwarder:
                             retry_func, *args):
         wait_seconds = error.seconds
         if wait_seconds > self.rl.max_flood_wait:
-            logger.error("FloodWait %ds 超过最大等待 %ds，放弃", wait_seconds, self.rl.max_flood_wait)
+            logger.error("FloodWait %ds exceeds max_flood_wait %ds; aborting", wait_seconds, self.rl.max_flood_wait)
             return None
-        logger.warning("FloodWaitError: 等待 %ds 后重试", wait_seconds)
+        logger.warning("FloodWaitError: waiting %ds before retry", wait_seconds)
         self.rl.on_flood_wait()
         await asyncio.sleep(wait_seconds)
         return await retry_func(*args)
@@ -809,7 +833,7 @@ class Forwarder:
         if msg:
             return msg
         logger.info(
-            "策略1探测: 高层 get_messages 未命中 chat=%s msg=%s ref=%s",
+            "Strategy 1 probe: high-level get_messages missed chat=%s msg=%s ref=%s",
             source_chat_id, msg_id, self._describe_peer(chat_or_entity),
         )
         msgs = await self._raw_get_messages_for_bot(source_chat_id, chat_or_entity, [msg_id])
@@ -833,7 +857,7 @@ class Forwarder:
             return msgs
 
         logger.info(
-            "策略1探测: 高层 get_messages 部分未命中 chat=%s want=%s got=%s ref=%s missing=%s",
+            "Strategy 1 probe: high-level get_messages partially missed chat=%s want=%s got=%s ref=%s missing=%s",
             source_chat_id, msg_ids, sorted(found_ids), self._describe_peer(chat_or_entity), missing_ids,
         )
         raw_msgs = await self._raw_get_messages_for_bot(source_chat_id, chat_or_entity, missing_ids)
@@ -881,7 +905,7 @@ class Forwarder:
         input_channel = await self._resolve_input_channel_for_bot(chat_or_entity, source_chat_id)
         if not input_channel:
             logger.info(
-                "策略1探测: 无法构造 InputChannel chat=%s ref=%s",
+                "Strategy 1 probe: unable to build InputChannel chat=%s ref=%s",
                 source_chat_id, self._describe_peer(chat_or_entity),
             )
             return []
@@ -893,7 +917,7 @@ class Forwarder:
             ))
         except Exception as e:
             logger.info(
-                "策略1探测: channels.getMessages 失败 chat=%s msg_ids=%s peer=%s err=%s",
+                "Strategy 1 probe: channels.getMessages failed chat=%s msg_ids=%s peer=%s err=%s",
                 source_chat_id, msg_ids, self._describe_peer(input_channel), e,
             )
             return []
@@ -904,7 +928,7 @@ class Forwarder:
             if getattr(m, "id", None) is not None and type(m).__name__ != "MessageEmpty"
         ]
         logger.info(
-            "策略1探测: channels.getMessages chat=%s msg_ids=%s peer=%s -> %s",
+            "Strategy 1 probe: channels.getMessages chat=%s msg_ids=%s peer=%s -> %s",
             source_chat_id, msg_ids, self._describe_peer(input_channel),
             [getattr(m, "id", None) for m in valid],
         )

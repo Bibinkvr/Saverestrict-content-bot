@@ -1,8 +1,9 @@
-"""Bot 命令处理器：注册所有 Telegram Bot 命令。"""
+"""Bot command handlers: register all Telegram Bot commands."""
 import asyncio
 import html
 import logging
 import re
+import yaml
 
 from telethon import TelegramClient, events, errors, Button
 from telethon.tl import types
@@ -18,6 +19,7 @@ from bot.handler_common import (
     STATUS_EMOJI,
     FetchTarget,
     ParsedSource,
+    extract_command_args,
     extract_tg_link,
 )
 from bot.telegram_utils import (
@@ -56,7 +58,7 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
         return user_id in admin_ids
 
     def _is_admin_via_chat_identity(event) -> bool:
-        """兼容匿名管理员/频道身份发言。"""
+        """Support anonymous admin / channel identity messages."""
         if not (event.is_group or event.is_channel):
             return False
         msg = getattr(event, "message", None)
@@ -64,25 +66,25 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             return False
         from_id = getattr(msg, "from_id", None)
         if from_id is None:
-            # 匿名管理员消息常见为 from_id 为空（Telethon）。
+            # Anonymous admin messages typically have empty from_id (Telethon).
             return True
         return isinstance(from_id, types.PeerChannel)
 
     async def _chat_has_configured_admin(chat_id: int) -> bool:
-        """检查目标群/频道中是否包含配置里的管理员。"""
+        """Check whether the target group/channel includes any configured admin."""
         try:
             admins = await bot.get_participants(
                 chat_id,
                 filter=types.ChannelParticipantsAdmins(),
             )
         except Exception as e:
-            logger.warning("拉取管理员列表失败 chat=%s err=%s", chat_id, e)
+            logger.warning("Failed to fetch admin list chat=%s err=%s", chat_id, e)
             return False
         admin_member_ids = {u.id for u in admins if getattr(u, "id", None) is not None}
         return bool(admin_member_ids & admin_ids)
 
     async def _require_admin(event, *, alert: bool = False) -> bool:
-        """统一管理员校验。"""
+        """Unified admin permission check."""
         if event.sender_id is not None and is_admin(event.sender_id):
             return True
         if event.is_private:
@@ -91,51 +93,114 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             if await _chat_has_configured_admin(event.chat_id):
                 return True
         if alert:
-            await event.answer("⛔ 无权限", alert=True)
+            await event.answer("⛔ Permission denied", alert=True)
         else:
-            await event.reply("⛔ 无权限")
+            await event.reply("⛔ Permission denied")
         return False
 
     async def _get_task_or_alert(event, task_id: int) -> dict | None:
-        """按 task_id 获取任务，不存在时给出回调提示。"""
+        """Fetch task by task_id, or show alert if not found."""
         task = await models.get_task(db, task_id)
         if task:
             return task
-        await event.answer("任务不存在", alert=True)
+        await event.answer("Task not found", alert=True)
         return None
 
     # ------------------------------------------------------------------
-    # 内部共享 helpers
+    # Internal shared helpers
     # ------------------------------------------------------------------
 
     async def _resolve_chat_id_connected(parsed: ParsedLink) -> int | None:
-        """解析链接对应的 chat_id；需要网络查询时先确保主 UserBot 已连接。"""
+        """Resolve chat_id for parsed link; ensure primary UserBot is connected if network lookup is needed."""
         if userbot_manager and not isinstance(parsed.chat_id, int):
             await userbot_manager.ensure_connected(userbot)
         return await resolve_chat_id(userbot, parsed)
 
     async def _parse_source(event) -> ParsedSource | None:
-        """从命令消息中解析链接并返回 ParsedSource。"""
+        """Parse Telegram link from command message and return ParsedSource."""
         text = event.raw_text
         mode = "forward" if "--forward" in text else "copy"
         link = extract_tg_link(text)
         if not link:
-            await event.reply("❌ 请提供有效的 Telegram 链接")
+            await event.reply("❌ Please provide a valid Telegram link")
             return None
         parsed = parse_link(link)
         if not parsed:
-            await event.reply("❌ 无法解析链接")
+            await event.reply("❌ Failed to parse link")
             return None
         source_id = await _resolve_chat_id_connected(parsed)
         if not source_id:
-            await event.reply("❌ 无法访问源频道/群组")
+            await event.reply("❌ Unable to access source channel/group")
             return None
         return ParsedSource(parsed=parsed, source_id=source_id, mode=mode)
+
+    async def _resolve_target(
+        event, target_token: str | None
+    ) -> tuple[int, int | None] | None:
+        """Resolve an optional target argument (t.me link, @username, or chat_id).
+
+        Falls back to the current chat/topic when target_token is omitted.
+        """
+        if not target_token:
+            return event.chat_id, get_target_topic_id(event)
+
+        target_chat_id: int | None = None
+        target_topic_id: int | None = None
+
+        link = extract_tg_link(target_token)
+        if link:
+            parsed_target = parse_link(link)
+            if not parsed_target:
+                await event.reply("❌ Invalid target link")
+                return None
+            if isinstance(parsed_target.chat_id, int):
+                target_chat_id = parsed_target.chat_id
+            else:
+                target_chat_id = await resolve_chat_id(bot, parsed_target)
+                if not target_chat_id:
+                    target_chat_id = await _resolve_chat_id_connected(parsed_target)
+            if not target_chat_id:
+                await event.reply("❌ Unable to access target channel/group")
+                return None
+            target_topic_id = (
+                parsed_target.topic_id
+                if parsed_target.topic_id is not None
+                else parsed_target.msg_id
+            )
+        elif target_token.lstrip("-").isdigit():
+            target_chat_id = int(target_token)
+        elif target_token.startswith("@") and len(target_token) > 1:
+            username = target_token.lstrip("@")
+            parsed_user = ParsedLink(chat_id=username)
+            target_chat_id = await resolve_chat_id(bot, parsed_user)
+            if not target_chat_id:
+                target_chat_id = await _resolve_chat_id_connected(parsed_user)
+            if not target_chat_id:
+                await event.reply(f"❌ Unable to resolve target {target_token}")
+                return None
+        else:
+            await event.reply(
+                f"❌ Invalid target `{target_token}`. Provide a t.me link, @username, or numeric chat ID."
+            )
+            return None
+
+        try:
+            await bot.get_input_entity(target_chat_id)
+        except Exception:
+            try:
+                await bot.get_entity(target_chat_id)
+            except Exception:
+                await event.reply(
+                    "❌ Bot cannot access the target channel/group. Make sure the Bot is added as an administrator in the target."
+                )
+                return None
+
+        return target_chat_id, target_topic_id
 
     async def _resolve_topic_display_name(
         chat_id: int, topic_id: int | None, *, prefer_bot: bool = False
     ) -> str:
-        """解析话题/线程名称，优先论坛话题名，失败回退线程顶层消息。"""
+        """Resolve topic/thread name, preferring forum topic title and falling back to top message."""
         if not topic_id:
             return ""
 
@@ -146,12 +211,12 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             if name and name != fallback:
                 return name
 
-        # General 话题 (id=1) 没有对应的 messageActionTopicCreate 服务消息，
-        # 不能用 get_messages(ids=1) 回退，否则会取到第一条用户消息的文本。
+        # General topic (id=1) has no messageActionTopicCreate service message;
+        # do not fall back to get_messages(ids=1) or it would read the first user message.
         if topic_id == 1:
             return "General"
 
-        # 非 forum 场景（评论区线程/普通线程）也可能带 top_msg_id。
+        # Non-forum threads (comment threads / regular threads) may also have top_msg_id.
         thread_clients = [bot, userbot] if prefer_bot else [userbot, bot]
         for client in thread_clients:
             try:
@@ -171,45 +236,45 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             if text:
                 return truncate(text.splitlines()[0], 20)
 
-        return "未知线程"
+        return "Unknown Thread"
 
     async def _describe_source_for_display(
         source_id: int, parsed: ParsedLink, client: TelegramClient | None = None
     ) -> str:
-        """构造源描述，确保话题展示优先使用真实名称。"""
+        """Build source description, preferring the real topic name."""
         ub = client or userbot
         source_desc = await describe_source(ub, source_id, parsed)
         if not parsed.topic_id:
             return source_desc
         topic_name = await _resolve_topic_display_name(source_id, parsed.topic_id)
         return source_desc.replace(
-            f"话题「#{parsed.topic_id}」",
-            f"话题「{topic_name}」",
+            f'Topic "#{parsed.topic_id}"',
+            f'Topic "{topic_name}"',
         )
 
     async def _resolve_chat_meta(
         client: TelegramClient, chat_id: int
     ) -> tuple[str, str, str]:
-        """解析实体元信息: (kind, visibility, name)。"""
+        """Resolve entity metadata: (kind, visibility, name)."""
         try:
             entity = await client.get_entity(chat_id)
             if isinstance(entity, types.Channel):
-                kind = "频道" if getattr(entity, "broadcast", False) else "群组"
+                kind = "Channel" if getattr(entity, "broadcast", False) else "Group"
                 username = getattr(entity, "username", None)
                 if username:
-                    return kind, "公开", f"@{username}"
+                    return kind, "Public", f"@{username}"
                 title = getattr(entity, "title", None) or str(chat_id)
-                return kind, "私有", title
+                return kind, "Private", title
 
             title = getattr(entity, "title", None)
             if title:
-                return "群组", "", title
+                return "Group", "", title
             first_name = getattr(entity, "first_name", None)
             if first_name:
-                return "群组", "", first_name
+                return "Group", "", first_name
         except Exception:
             pass
-        return "频道/群组", "", str(chat_id)
+        return "Channel/Group", "", str(chat_id)
 
     async def _format_chat_topic_display(
         chat_id: int,
@@ -218,9 +283,9 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
         prefer_bot: bool = False,
         short: bool = False,
     ) -> str:
-        """统一格式化: 频道/群组 + 话题。"""
+        """Format display string: Channel/Group + Topic."""
         clients = [bot, userbot] if prefer_bot else [userbot, bot]
-        kind, visibility, name = "频道/群组", "", str(chat_id)
+        kind, visibility, name = "Channel/Group", "", str(chat_id)
         for client in clients:
             kind, visibility, name = await _resolve_chat_meta(client, chat_id)
             if name != str(chat_id):
@@ -239,13 +304,13 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             if short:
                 base += f"/{truncate(topic_name, 8)}"
             else:
-                base += f" + 话题「{topic_name}」"
+                base += f' + Topic "{topic_name}"'
         return base
 
     async def _ensure_userbot_joined_source_for_monitor(
         source_chat_id: int, source_topic_id: int | None
     ) -> tuple[bool, str | None, TelegramClient | None]:
-        """校验 monitor 前提: userbot 已加入源。返回 (ok, reason, active_userbot)。"""
+        """Verify monitor prerequisite: UserBot has joined the source. Returns (ok, reason, active_userbot)."""
         active_ub = None
         if userbot_manager:
             active_ub, _ = await userbot_manager.resolve_accessible_userbot(source_chat_id)
@@ -260,24 +325,24 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             )
             return (
                 False,
-                "❌ /monitor 要求 UserBot 必须先加入源后才会生效。\n"
-                f"📌 源: {source_text}\n"
-                "请先让 UserBot 加入该源，再执行 /monitor。",
+                "❌ /monitor requires the UserBot to join the source first.\n"
+                f"📌 Source: {source_text}\n"
+                "Please have the UserBot join this source, then run /monitor again.",
                 None,
             )
         except Exception as e:
-            logger.warning("校验 userbot 源加入状态失败 source=%s err=%s", source_chat_id, e)
+            logger.warning("Failed to verify UserBot membership for source=%s err=%s", source_chat_id, e)
             source_text = await _format_chat_topic_display(
                 source_chat_id, source_topic_id
             )
             return (
                 False,
-                "❌ 无法确认 UserBot 对源的可访问性，请先确保 UserBot 已加入源。\n"
-                f"📌 源: {source_text}",
+                "❌ Unable to verify UserBot access to the source. Please ensure the UserBot has joined.\n"
+                f"📌 Source: {source_text}",
                 None,
             )
 
-        # Channel/超级群走参与者校验；其它会话默认放行。
+        # Channel/supergroup uses participant check; other chats pass by default.
         if not isinstance(entity, types.Channel):
             return True, None, active_ub
 
@@ -291,9 +356,9 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             )
             return (
                 False,
-                "❌ /monitor 未生效：UserBot 尚未加入源。\n"
-                f"📌 源: {source_text}\n"
-                "请先让 UserBot 加入该频道/群组后，再执行 /monitor。",
+                "❌ /monitor inactive: UserBot has not joined the source.\n"
+                f"📌 Source: {source_text}\n"
+                "Please have the UserBot join this channel/group, then run /monitor again.",
                 None,
             )
         except errors.ChannelPrivateError:
@@ -302,14 +367,14 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             )
             return (
                 False,
-                "❌ /monitor 未生效：源为私有且 UserBot 无访问权限。\n"
-                f"📌 源: {source_text}\n"
-                "请先让 UserBot 加入该源后重试。",
+                "❌ /monitor inactive: source is private and UserBot lacks access.\n"
+                f"📌 Source: {source_text}\n"
+                "Please have the UserBot join this source and retry.",
                 None,
             )
         except Exception as e:
-            logger.warning("GetParticipant 校验失败 source=%s err=%s", source_chat_id, e)
-            # 某些场景参与者列表受限，回退到读取探测。
+            logger.warning("GetParticipant check failed source=%s err=%s", source_chat_id, e)
+            # In some cases participant lists are restricted; fall back to read probe.
             try:
                 await active_ub.get_messages(source_chat_id, limit=1)
                 return True, None, active_ub
@@ -319,14 +384,14 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                 )
                 return (
                     False,
-                    "❌ /monitor 要求 UserBot 可读取源消息，但当前不可读。\n"
-                    f"📌 源: {source_text}\n"
-                    "请先让 UserBot 加入该源后重试。",
+                    "❌ /monitor requires the UserBot to be able to read source messages, but it currently cannot.\n"
+                    f"📌 Source: {source_text}\n"
+                    "Please have the UserBot join this source and retry.",
                     None,
                 )
 
     async def _stop_running_task(task: dict):
-        """停止一个运行中的任务（sync / sync_restricted / monitor）。"""
+        """Stop a running task (sync / sync_restricted / monitor)."""
         tid = task["id"]
         if task["type"] in ("sync", "sync_restricted"):
             syncer.cancel(tid)
@@ -338,7 +403,7 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             await monitor_manager.stop_monitor(tid)
 
     async def _build_task_buttons(tasks: list) -> list:
-        """为任务列表构建单列 inline button。"""
+        """Build single-column inline buttons for the task list."""
         buttons = []
         for t in tasks:
             emoji = "🔄" if t["type"] in ("sync", "sync_restricted") else "👁"
@@ -348,13 +413,13 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             )
             label = f"{status}{emoji} #{t['id']} {src}"
             buttons.append([Button.inline(truncate(label, 48), data=f"task:{t['id']}")])
-        buttons.append([Button.inline("🗑 清空所有任务", data="clear_all")])
+        buttons.append([Button.inline("🗑 Clear All Tasks", data="clear_all")])
         return buttons
 
     async def _resolve_private_fetch_target(parsed: ParsedLink,
                                             source_id: int,
                                             client: TelegramClient | None = None) -> FetchTarget | None:
-        """将私聊解析的 parsed link 解析为真实抓取 chat/msg。"""
+        """Resolve a private-chat parsed link into the actual fetch chat/msg."""
         fetch_chat_id = source_id
         target_msg_id = parsed.msg_id
         ub = client or userbot
@@ -366,18 +431,18 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                 return None
             fetch_chat_id = linked_id
             target_msg_id = parsed.comment_id
-            logger.info("评论链接 → 讨论群 %s 消息 %s", fetch_chat_id, parsed.comment_id)
+            logger.info("Comment link -> discussion group %s message %s", fetch_chat_id, parsed.comment_id)
         return FetchTarget(chat_id=fetch_chat_id, msg_id=target_msg_id)
 
     async def _pre_warm_bot_cache(
         parsed: ParsedLink, source_id: int, fetch_chat_id: int
     ):
-        """尝试预热 Bot 实体缓存，使策略1(Bot直接)能命中。
+        """Try to pre-warm Bot entity cache so Strategy 1 (Bot direct) can hit.
 
-        在 handler 层仍持有原始用户名字符串 (parsed.chat_id)，
-        利用它让 Bot 主动向 Telegram 解析并缓存 access_hash。
+        While the handler still holds the original username string (parsed.chat_id),
+        use it so the Bot resolves and caches access_hash with Telegram.
         """
-        # 已有缓存则跳过
+        # Skip if already cached
         try:
             await bot.get_input_entity(fetch_chat_id)
             return
@@ -388,34 +453,34 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             parsed.chat_id if isinstance(parsed.chat_id, str) else None
         )
         if not original_username:
-            return  # 私有链接(纯数字 ID)，无用户名可用
+            return  # Private link (numeric ID only), no username available
 
         try:
             channel_entity = await bot.get_entity(original_username)
-            logger.info("Bot 预热: 已解析 @%s", original_username)
+            logger.info("Bot pre-warm: resolved @%s", original_username)
         except Exception as e:
-            logger.debug("Bot 预热 @%s 失败: %s", original_username, e)
+            logger.debug("Bot pre-warm @%s failed: %s", original_username, e)
             return
 
         try:
             await bot.get_input_entity(channel_entity)
-            logger.info("Bot 预热: 已缓存源 peer @%s", original_username)
+            logger.info("Bot pre-warm: cached source peer @%s", original_username)
         except Exception as e:
-            logger.debug("Bot 预热源 peer 失败 @%s: %s", original_username, e)
+            logger.debug("Bot pre-warm source peer failed @%s: %s", original_username, e)
 
-        # 评论链接: fetch_chat_id 是讨论群而非频道，需额外解析讨论群
+        # Comment link: fetch_chat_id is the discussion group rather than the channel
         if parsed.comment_id and fetch_chat_id != source_id:
             try:
                 await bot(GetFullChannelRequest(channel_entity))
-                logger.info("Bot 预热: 已解析讨论群(来自 @%s)", original_username)
+                logger.info("Bot pre-warm: resolved discussion group (from @%s)", original_username)
             except Exception as e:
-                logger.debug("Bot 预热讨论群失败: %s", e)
+                logger.debug("Bot pre-warm discussion group failed: %s", e)
             try:
                 discussion_entity = await bot.get_entity(fetch_chat_id)
                 await bot.get_input_entity(discussion_entity)
-                logger.info("Bot 预热: 已缓存讨论群 peer %s", fetch_chat_id)
+                logger.info("Bot pre-warm: cached discussion peer %s", fetch_chat_id)
             except Exception as e:
-                logger.debug("Bot 预热讨论群 peer 失败 %s: %s", fetch_chat_id, e)
+                logger.debug("Bot pre-warm discussion peer failed %s: %s", fetch_chat_id, e)
 
     def _build_source_url(raw_text: str, parsed: ParsedLink, source_id: int) -> str:
         raw_link = extract_tg_link(raw_text)
@@ -455,7 +520,7 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
         else:
             combined = link_tag
 
-        logger.info("私聊来源链接准备追加: target_msg=%s is_media=%s source_url=%s",
+        logger.info("Preparing to append source link in private chat: target_msg=%s is_media=%s source_url=%s",
                     target_msg_id, is_media, source_url)
         try:
             await bot.edit_message(
@@ -464,11 +529,11 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                 parse_mode="md",
                 link_preview=False,
             )
-            logger.info("私聊来源链接追加成功: target_msg=%s", target_msg_id)
+            logger.info("Appended source link in private chat: target_msg=%s", target_msg_id)
         except errors.MessageNotModifiedError:
             pass
         except Exception as e:
-            logger.warning("私聊编辑追加 Markdown 来源链接失败 (%s: %s)，尝试 HTML 回退",
+            logger.warning("Failed to append Markdown source link in private chat (%s: %s), trying HTML fallback",
                            type(e).__name__, e)
             try:
                 html_link = f'<a href="{html.escape(source_url)}">Source Link</a>'
@@ -489,33 +554,33 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                     parse_mode="html",
                     link_preview=False,
                 )
-                logger.info("私聊来源链接 HTML 回退追加成功: target_msg=%s", target_msg_id)
+                logger.info("Appended source link via HTML fallback in private chat: target_msg=%s", target_msg_id)
             except Exception as e2:
-                logger.warning("私聊追加来源链接失败: target_msg=%s, err=%s", target_msg_id, e2)
+                logger.warning("Failed to append source link in private chat: target_msg=%s, err=%s", target_msg_id, e2)
 
     async def _forward_private_message(event, fetch_chat_id: int, msg,
                                        parsed: ParsedLink,
                                        client: TelegramClient | None = None,
                                        source_url: str | None = None):
-        """私聊链接解析后的统一转发逻辑。"""
+        """Unified forwarding logic after resolving a link in private chat."""
         ub = client or userbot
         reply_to_id = event.message.id
         kind = classify_message_kind(msg, single=parsed.single)
         if kind == "album":
             album_msgs = await collect_album_messages(
                 ub, fetch_chat_id, msg, window=10)
-            logger.info("媒体集合: %d 条, grouped_id=%s",
+            logger.info("Media album: %d items, grouped_id=%s",
                         len(album_msgs), msg.grouped_id)
             source_ids = [m.id for m in album_msgs]
             target_ids = await forwarder.forward_album(
                 fetch_chat_id, source_ids, event.chat_id, mode="copy",
                 target_topic_id=reply_to_id, caller="private", userbot=ub)
             if not target_ids:
-                await event.reply("❌ 转发失败，已尝试所有策略")
+                await event.reply("❌ Forwarding failed after trying all strategies")
                 return
 
             if append_source_link and source_url and target_ids:
-                # 寻找原相册中带有 caption 的索引，若全无则默认取第 1 条 (index 0)
+                # Find the index of the album item with a caption; default to the first item (index 0)
                 caption_idx = 0
                 for idx, m in enumerate(album_msgs):
                     if m.text:
@@ -528,14 +593,14 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
 
         if kind in ("media", "text"):
             if kind == "media":
-                logger.info("单条媒体消息")
+                logger.info("Single media message")
             else:
-                logger.info("纯文本消息")
+                logger.info("Plain text message")
             target_id = await forwarder.forward_message(
                 fetch_chat_id, msg.id, event.chat_id, mode="copy",
                 target_topic_id=reply_to_id, caller="private", userbot=ub)
             if not target_id:
-                await event.reply("❌ 转发失败，已尝试所有策略")
+                await event.reply("❌ Forwarding failed after trying all strategies")
                 return
 
             if append_source_link and source_url and target_id:
@@ -543,7 +608,7 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                 await _append_link_to_target(event.chat_id, target_id, msg.text or "", source_url, is_media=is_media)
             return
 
-        await event.reply("❌ 消息内容为空")
+        await event.reply("❌ Message content is empty")
 
     async def _parse_private_link_and_source(
         event,
@@ -554,12 +619,12 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
 
         parsed = parse_link(link)
         if not parsed or not parsed.msg_id:
-            await event.reply("❌ 无法解析链接，需要包含消息ID")
+            await event.reply("❌ Failed to parse link; a message ID is required")
             return None
 
         source_id = await _resolve_chat_id_connected(parsed)
         if not source_id:
-            await event.reply("❌ 无法访问该频道/群组")
+            await event.reply("❌ Unable to access this channel/group")
             return None
 
         return parsed, source_id
@@ -570,58 +635,62 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
         try:
             msg = await ub.get_messages(fetch_target.chat_id, ids=fetch_target.msg_id)
             if not msg:
-                await event.reply("❌ 消息不存在")
+                await event.reply("❌ Message not found")
                 return None
             return msg
         except ValueError as e:
             if "input entity" in str(e):
-                await event.reply("❌ UserBot 未加入该私有频道/群组，无法访问")
+                await event.reply("❌ UserBot has not joined this private channel/group and cannot access it")
             else:
-                await event.reply(f"❌ 获取消息失败: {e}")
-            logger.warning("私聊解析失败: %s", e)
+                await event.reply(f"❌ Failed to fetch message: {e}")
+            logger.warning("Private link resolution failed: %s", e)
         except errors.ChannelPrivateError:
-            await event.reply("❌ 该频道/群组为私有，UserBot 未加入无法访问")
+            await event.reply("❌ This channel/group is private and UserBot has not joined")
         except Exception as e:
-            logger.warning("私聊解析失败: %s", e)
-            await event.reply(f"❌ 获取消息失败: {e}")
+            logger.warning("Private link resolution failed: %s", e)
+            await event.reply(f"❌ Failed to fetch message: {e}")
         return None
 
     # ------------------------------------------------------------------
-    # 命令处理器
+    # Command handlers
     # ------------------------------------------------------------------
 
     @bot.on(events.NewMessage(pattern=r"/start(?:@\w+)?$"))
     async def on_start(event):
-        logger.info("收到 /start 命令 from user=%s chat=%s", event.sender_id, event.chat_id)
+        logger.info("Received /start command from user=%s chat=%s", event.sender_id, event.chat_id)
         await event.reply(
-            "🤖 Telegram 转发 Bot\n\n"
-            "功能:\n"
-            "• 私聊发链接 → 解析受限内容\n"
-            "• /sync <链接> → 同步历史消息到当前群\n"
-            "• /syncrestrictedmsg <链接> → 通过 Takeout导出数据接口 补发受限消息\n"
-            "• /takeout <链接> → 通过 Takeout导出数据接口 解析单条消息/相册\n"
-            "• /monitor <链接> → 监控新消息转发到当前群（需 UserBot 先加入源）\n"
-            "• /list → 管理所有任务\n"
-            "• /settings → 查看配置")
+            "🤖 Telegram Forward Bot\n\n"
+            "Features:\n"
+            "• Send a link in private chat -> Resolve restricted content\n"
+            "• /sync <link> [target] -> Sync historical messages to current chat or target channel\n"
+            "• /syncrestrictedmsg <link> [target] -> Resend restricted messages via Takeout export API\n"
+            "• /takeout <link> [target] -> Resolve a single message/album via Takeout export API\n"
+            "• /monitor <link> [target] -> Monitor new messages and forward (UserBot must join source first)\n"
+            "• /list -> Manage all tasks\n"
+            "• /settings -> View settings")
 
     @bot.on(events.NewMessage(pattern=r"/help(?:@\w+)?$"))
     async def on_help(event):
         await event.reply(
-            "📖 使用说明:\n\n"
-            "/sync <链接> [--forward] — 同步源历史到当前群\n"
-            "/syncrestrictedmsg <链接> — 通过 Takeout导出数据接口 补发受限消息到当前群\n"
-            "/takeout <链接> — 通过 Takeout导出数据接口 解析单条消息/相册到当前群\n"
-            "/monitor <链接> [--forward] — 监控源新消息到当前群（要求 UserBot 已加入源）\n"
-            "/list — 管理所有任务（含暂停/恢复/删除）\n"
-            "/settings — 查看限流配置\n\n"
-            "链接格式:\n"
+            "📖 Usage Instructions:\n\n"
+            "/sync <link> [target] [--forward] — Sync source history to current chat or target\n"
+            "/syncrestrictedmsg <link> [target] — Resend restricted messages via Takeout export API\n"
+            "/takeout <link> [target] — Resolve a single message/album via Takeout export API\n"
+            "/monitor <link> [target] [--forward] — Monitor new source messages (UserBot must join source first)\n"
+            "/list — Manage all tasks (pause/resume/delete)\n"
+            "/settings — View rate limit settings\n\n"
+            "Target formats (optional; defaults to current chat):\n"
+            "• @target_channel\n"
+            "• https://t.me/target_channel or https://t.me/c/123456\n"
+            "• -1001234567890 (numeric chat ID)\n\n"
+            "Source link formats:\n"
             "• https://t.me/channel/123\n"
             "• https://t.me/c/123456/789\n"
-            "• https://t.me/c/123456/3/962 (话题)")
+            "• https://t.me/c/123456/3/962 (topic)")
 
     @bot.on(events.NewMessage(pattern=r"/sync(?:@\w+)?\s+"))
     async def on_sync(event):
-        logger.info("收到 /sync 命令 from user=%s chat=%s", event.sender_id, event.chat_id)
+        logger.info("Received /sync command from user=%s chat=%s", event.sender_id, event.chat_id)
         if not await _require_admin(event):
             return
 
@@ -632,17 +701,22 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
         source_id = result.source_id
         mode = result.mode
 
-        target_chat_id = event.chat_id
-        target_topic_id = get_target_topic_id(event)
+        args = extract_command_args(event.raw_text)
+        target_token = args[1] if len(args) >= 2 else None
+        target_res = await _resolve_target(event, target_token)
+        if not target_res:
+            return
+        target_chat_id, target_topic_id = target_res
+        notify_topic_id = get_target_topic_id(event)
 
         active_ub = None
         if userbot_manager:
             active_ub, err_msg = await userbot_manager.resolve_accessible_userbot(source_id)
             if not active_ub and parsed.is_private:
-                await event.reply(f"❌ {err_msg or '所有配置的 UserBot 均未加入该私有频道/群组'}")
+                await event.reply(f"❌ {err_msg or 'None of the configured UserBots have joined this private channel/group'}")
                 return
 
-        logger.info("创建同步任务: source=%s topic=%s -> target=%s target_topic=%s mode=%s (UserBot: %s)",
+        logger.info("Creating sync task: source=%s topic=%s -> target=%s target_topic=%s mode=%s (UserBot: %s)",
                      source_id, parsed.topic_id, target_chat_id, target_topic_id, mode,
                      getattr(active_ub, '_phone', 'default'))
         task_id = await models.create_task(
@@ -657,25 +731,25 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             target_chat_id, target_topic_id, prefer_bot=True
         )
         start_msg = await event.reply(
-            f"🚀 同步任务 #{task_id} 已创建\n"
-            f"📌 源: {source_desc}\n"
-            f"🎯 目标: {target_desc}\n"
-            f"⏱ 转发间隔: {interval[0]}-{interval[1]}秒/条\n"
-            f"📋 模式: {mode}")
+            f"🚀 Sync task #{task_id} created\n"
+            f"📌 Source: {source_desc}\n"
+            f"🎯 Target: {target_desc}\n"
+            f"⏱ Interval: {interval[0]}-{interval[1]}s/msg\n"
+            f"📋 Mode: {mode}")
 
         task = asyncio.create_task(syncer.start_sync(
             task_id, source_id, target_chat_id, mode,
             source_topic_id=parsed.topic_id,
             target_topic_id=target_topic_id,
             notify_chat_id=event.chat_id,
-            notify_topic_id=target_topic_id,
+            notify_topic_id=notify_topic_id,
             notify_reply_to_msg_id=start_msg.id,
             userbot=active_ub))
         _sync_tasks[task_id] = task
 
     @bot.on(events.NewMessage(pattern=r"/syncrestrictedmsg(?:@\w+)?\s+"))
     async def on_sync_restricted(event):
-        logger.info("收到 /syncRestrictedMsg 命令 from user=%s chat=%s", event.sender_id, event.chat_id)
+        logger.info("Received /syncrestrictedmsg command from user=%s chat=%s", event.sender_id, event.chat_id)
         if not await _require_admin(event):
             return
 
@@ -685,18 +759,23 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
         parsed = result.parsed
         source_id = result.source_id
 
-        target_chat_id = event.chat_id
-        target_topic_id = get_target_topic_id(event)
+        args = extract_command_args(event.raw_text)
+        target_token = args[1] if len(args) >= 2 else None
+        target_res = await _resolve_target(event, target_token)
+        if not target_res:
+            return
+        target_chat_id, target_topic_id = target_res
+        notify_topic_id = get_target_topic_id(event)
 
         active_ub = None
         if userbot_manager:
             active_ub, err_msg = await userbot_manager.resolve_accessible_userbot(source_id)
             if not active_ub and parsed.is_private:
-                await event.reply(f"❌ {err_msg or '所有配置的 UserBot 均未加入该私有频道/群组'}")
+                await event.reply(f"❌ {err_msg or 'None of the configured UserBots have joined this private channel/group'}")
                 return
 
         logger.info(
-            "创建受限同步任务: source=%s topic=%s -> target=%s target_topic=%s (UserBot: %s)",
+            "Creating restricted sync task: source=%s topic=%s -> target=%s target_topic=%s (UserBot: %s)",
             source_id, parsed.topic_id, target_chat_id, target_topic_id,
             getattr(active_ub, '_phone', 'default')
         )
@@ -713,11 +792,11 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             target_chat_id, target_topic_id, prefer_bot=True
         )
         start_msg = await event.reply(
-            f"🔓 受限消息同步任务 #{task_id} 已创建\n"
-            f"📌 源: {source_desc}\n"
-            f"🎯 目标: {target_desc}\n"
-            f"⏱ 转发间隔: {interval[0]}-{interval[1]}秒/条\n"
-            f"📋 模式: Takeout + Copy（仅同步受限消息）"
+            f"🔓 Restricted sync task #{task_id} created\n"
+            f"📌 Source: {source_desc}\n"
+            f"🎯 Target: {target_desc}\n"
+            f"⏱ Interval: {interval[0]}-{interval[1]}s/msg\n"
+            f"📋 Mode: Takeout + Copy (restricted messages only)"
         )
 
         task = asyncio.create_task(restricted_syncer.start_sync(
@@ -725,7 +804,7 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             source_topic_id=parsed.topic_id,
             target_topic_id=target_topic_id,
             notify_chat_id=event.chat_id,
-            notify_topic_id=target_topic_id,
+            notify_topic_id=notify_topic_id,
             notify_reply_to_msg_id=start_msg.id,
             userbot=active_ub,
         ))
@@ -733,69 +812,74 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
 
     @bot.on(events.NewMessage(pattern=r"^/takeout(?:@\w+)?(?:\s+(.+))?$"))
     async def on_takeout(event):
-        """通过 Takeout 导出接口解析单条链接或回复消息。"""
+        """Resolve a single link or replied message via the Takeout export API."""
         if event.is_private:
             if not allow_public and not is_admin(event.sender_id):
-                await event.reply("⛔ 无权限使用此命令")
+                await event.reply("⛔ Permission denied for this command")
                 return
         else:
             if not await _require_admin(event):
                 return
 
+        args = extract_command_args(event.raw_text)
         link = extract_tg_link(event.raw_text)
+        target_token = args[1] if (link and len(args) >= 2) else None
         if not link and event.is_reply:
             reply = await event.get_reply_message()
             if reply and reply.raw_text:
                 link = extract_tg_link(reply.raw_text)
+                target_token = args[0] if len(args) >= 1 else None
 
         if not link:
-            await event.reply("❌ 请提供有效的 Telegram 消息链接，或回复包含链接的消息。\n格式：`/takeout <链接>`")
+            await event.reply("❌ Please provide a valid Telegram message link, or reply to a message containing a link.\nFormat: `/takeout <link>`")
             return
 
         parsed = parse_link(link)
         if not parsed or not parsed.msg_id:
-            await event.reply("❌ 无法解析链接，链接中必须包含消息 ID")
+            await event.reply("❌ Failed to parse link; it must contain a message ID")
             return
 
         source_id = await _resolve_chat_id_connected(parsed)
         if not source_id:
-            await event.reply("❌ 无法访问源频道/群组")
+            await event.reply("❌ Unable to access source channel/group")
             return
 
         fetch_target = await _resolve_private_fetch_target(parsed, source_id)
         if not fetch_target:
-            await event.reply("❌ 无法获取讨论群实体，评论链接无法解析")
+            await event.reply("❌ Unable to get discussion group entity; comment link cannot be resolved")
             return
 
-        # 多 UserBot 按配置优先顺序探测（第 1 轮 Session 本地缓存命中，第 2 轮 dialogs 刷新命中）
+        # Probe multiple UserBots in priority order (Round 1 local session cache, Round 2 dialogs refresh)
         active_ub = userbot
         if userbot_manager:
             active_ub, err_msg = await userbot_manager.resolve_accessible_userbot(
                 fetch_target.chat_id, fetch_target.msg_id
             )
             if not active_ub:
-                await event.reply(f"❌ {err_msg or '所有配置的 UserBot 均未加入该私有频道/群组，无法访问'}")
+                await event.reply(f"❌ {err_msg or 'None of the configured UserBots have joined this private channel/group'}")
                 return
 
         phone = getattr(active_ub, "_phone", "default")
         ub_idx = getattr(active_ub, "_userbot_index", 1)
         source_desc = await _describe_source_for_display(source_id, parsed, client=active_ub)
-        logger.info("收到 /takeout 命令: user=%s chat=%s 源=%s msg=%s (UserBot: #%d %s)",
+        logger.info("Received /takeout command: user=%s chat=%s source=%s msg=%s (UserBot: #%d %s)",
                     event.sender_id, event.chat_id, source_desc, fetch_target.msg_id, ub_idx, phone)
 
-        target_chat_id = event.chat_id
-        target_topic_id = get_target_topic_id(event)
+        target_res = await _resolve_target(event, target_token)
+        if not target_res:
+            return
+        target_chat_id, target_topic_id = target_res
         real_chat_id = SyncComponentBase._ensure_supergroup_id(fetch_target.chat_id)
         source_url = _build_source_url(link, parsed, source_id)
 
         try:
-            logger.info("正在启动 UserBot #%d [%s] 的 Takeout 会话...", ub_idx, phone)
+            logger.info("Starting Takeout session for UserBot #%d [%s]...", ub_idx, phone)
             async with active_ub.takeout() as takeout:
-                logger.info("Takeout 会话已建立，拉取目标消息 real_chat=%s msg_id=%s...",
+                logger.info("Takeout session established, fetching target message real_chat=%s msg_id=%s...",
                             real_chat_id, fetch_target.msg_id)
                 msg = await takeout.get_messages(real_chat_id, ids=fetch_target.msg_id)
                 if not msg:
-                    await event.reply("❌ 消息不存在或无法通过 Takeout 获取")
+                    await event.reply("❌ Message not found or unavailable via Takeout")
                     return
 
                 kind = classify_message_kind(msg, single=parsed.single)
@@ -803,7 +887,7 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                     album_msgs = await collect_album_messages(
                         takeout, real_chat_id, msg, window=10
                     )
-                    logger.info("Takeout 媒体集合: %d 条, grouped_id=%s",
+                    logger.info("Takeout media album: %d items, grouped_id=%s",
                                 len(album_msgs), msg.grouped_id)
 
                     if append_source_link and source_url:
@@ -828,9 +912,9 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                         takeout, album_msgs, target_chat_id, target_topic_id
                     )
                     if not target_ids:
-                        await event.reply("❌ Takeout 相册发送失败")
+                        await event.reply("❌ Takeout album send failed")
                     else:
-                        logger.info("✅ Takeout 相册发送成功: %s", target_ids)
+                        logger.info("✅ Takeout album sent successfully: %s", target_ids)
                     return
 
                 if kind in ("media", "text"):
@@ -852,32 +936,32 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                         takeout, msg, target_chat_id, target_topic_id
                     )
                     if not target_id:
-                        await event.reply("❌ Takeout 消息发送失败")
+                        await event.reply("❌ Takeout message send failed")
                     else:
-                        logger.info("✅ Takeout 消息发送成功: %s", target_id)
+                        logger.info("✅ Takeout message sent successfully: %s", target_id)
                     return
 
-                await event.reply("❌ 消息内容为空")
+                await event.reply("❌ Message content is empty")
 
         except errors.TakeoutInitDelayError as e:
-            logger.warning("Takeout 启动延迟: 需要等待 %s 秒", e.seconds)
-            await event.reply(f"⚠️ Telegram Takeout 初始化限制：需等待 {e.seconds} 秒，或需在官方客户端确认导出授权。")
+            logger.warning("Takeout init delay: wait %s seconds", e.seconds)
+            await event.reply(f"⚠️ Telegram Takeout initialization delay: wait {e.seconds}s, or confirm the export request in an official Telegram client.")
         except errors.ChatForwardsRestrictedError:
-            logger.warning("Takeout 仍提示转发受限")
-            await event.reply("❌ Takeout 转发失败：来源受限或目标群组无法接收")
+            logger.warning("Takeout still reports forwarding restricted")
+            await event.reply("❌ Takeout forward failed: source is restricted or target chat cannot receive it")
         except errors.UserPrivacyRestrictedError:
-            logger.warning("用户隐私设置限制私聊")
-            await event.reply("❌ 发送失败：目标用户的隐私设置不允许 UserBot 发送私聊消息")
+            logger.warning("User privacy settings restrict private messages")
+            await event.reply("❌ Send failed: target user's privacy settings do not allow messages from the UserBot")
         except errors.FloodWaitError as e:
-            logger.warning("Takeout 触发 FloodWait: %s秒", e.seconds)
-            await event.reply(f"⏳ 触发 Telegram 频率限制，请等待 {e.seconds} 秒后重试")
+            logger.warning("Takeout hit FloodWait: %ss", e.seconds)
+            await event.reply(f"⏳ Hit Telegram rate limit; please retry after {e.seconds} seconds")
         except Exception as e:
-            logger.error("Takeout 执行异常: %s", e, exc_info=True)
-            await event.reply(f"❌ Takeout 处理失败: {e}")
+            logger.error("Takeout execution error: %s", e, exc_info=True)
+            await event.reply(f"❌ Takeout failed: {e}")
 
     @bot.on(events.NewMessage(pattern=r"/monitor(?:@\w+)?\s+"))
     async def on_monitor(event):
-        logger.info("收到 /monitor 命令 from user=%s chat=%s", event.sender_id, event.chat_id)
+        logger.info("Received /monitor command from user=%s chat=%s", event.sender_id, event.chat_id)
         if not await _require_admin(event):
             return
 
@@ -888,8 +972,12 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
         source_id = result.source_id
         mode = result.mode
 
-        target_chat_id = event.chat_id
-        target_topic_id = get_target_topic_id(event)
+        args = extract_command_args(event.raw_text)
+        target_token = args[1] if len(args) >= 2 else None
+        target_res = await _resolve_target(event, target_token)
+        if not target_res:
+            return
+        target_chat_id, target_topic_id = target_res
         ok, reason, active_ub = await _ensure_userbot_joined_source_for_monitor(
             source_id, parsed.topic_id
         )
@@ -897,7 +985,7 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             await event.reply(reason)
             return
 
-        logger.info("创建监控任务: source=%s topic=%s -> target=%s target_topic=%s mode=%s (UserBot: %s)",
+        logger.info("Creating monitor task: source=%s topic=%s -> target=%s target_topic=%s mode=%s (UserBot: %s)",
                      source_id, parsed.topic_id, target_chat_id, target_topic_id, mode,
                      getattr(active_ub, '_phone', 'default'))
         task_id = await models.create_task(
@@ -915,13 +1003,13 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
         target_desc = await _format_chat_topic_display(
             target_chat_id, target_topic_id, prefer_bot=True
         )
-        logger.info("监控任务 #%s 已启动", task_id)
+        logger.info("Monitor task #%s started", task_id)
         await event.reply(
-            f"👁 监控任务 #{task_id} 已启动\n"
-            f"📌 源: {source_desc}\n"
-            f"🎯 目标: {target_desc}\n"
-            "✅ 已校验 UserBot 可访问该源\n"
-            f"📋 模式: {mode}")
+            f"👁 Monitor task #{task_id} started\n"
+            f"📌 Source: {source_desc}\n"
+            f"🎯 Target: {target_desc}\n"
+            "✅ Verified UserBot access to source\n"
+            f"📋 Mode: {mode}")
 
     @bot.on(events.NewMessage(pattern=r"/list(?:@\w+)?$"))
     async def on_list(event):
@@ -930,23 +1018,23 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
 
         tasks = await models.get_all_active_tasks(db)
         if not tasks:
-            await event.reply("📭 没有活跃的任务")
+            await event.reply("📭 No active tasks")
             return
 
         buttons = await _build_task_buttons(tasks)
-        await event.reply("📋 任务列表（点击管理）:", buttons=buttons)
+        await event.reply("📋 Task List (click to manage):", buttons=buttons)
 
     async def _show_task_detail(event, task_id: int):
-        """渲染任务详情内联键盘（共享逻辑）。"""
+        """Render task detail inline keyboard (shared logic)."""
         t = await models.get_task(db, task_id)
         if not t:
-            await event.answer("任务不存在", alert=True)
+            await event.answer("Task not found", alert=True)
             return
 
         emoji = "🔄" if t["type"] in ("sync", "sync_restricted") else "👁"
         status = STATUS_EMOJI.get(t["status"], "❓")
 
-        # 解析源/目标完整信息（频道/群组 + 话题）。
+        # Resolve full source/target info (channel/group + topic).
         src_desc = await _format_chat_topic_display(
             t["source_chat_id"], t["source_topic_id"]
         )
@@ -958,25 +1046,25 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                                          t["source_topic_id"])
 
         text = (
-            f"{emoji} 任务 #{t['id']}\n"
-            f"类型: {t['type']} | 模式: {t['mode']}\n"
-            f"状态: {status} {t['status']}\n"
-            f"源: {src_desc}\n"
-            f"目标: {tgt_desc}")
+            f"{emoji} Task #{t['id']}\n"
+            f"Type: {t['type']} | Mode: {t['mode']}\n"
+            f"Status: {status} {t['status']}\n"
+            f"Source: {src_desc}\n"
+            f"Target: {tgt_desc}")
 
         buttons = []
         if source_link:
-            buttons.append([Button.url("🔗 打开源", source_link)])
+            buttons.append([Button.url("🔗 Open Source", source_link)])
 
         action_row = []
         if t["status"] == "running":
-            action_row.append(Button.inline("⏸ 暂停", data=f"pause:{task_id}"))
+            action_row.append(Button.inline("⏸ Pause", data=f"pause:{task_id}"))
         elif t["status"] in ("paused", "failed"):
-            action_row.append(Button.inline("▶️ 恢复", data=f"resume:{task_id}"))
-        action_row.append(Button.inline("🗑 删除", data=f"delete:{task_id}"))
+            action_row.append(Button.inline("▶️ Resume", data=f"resume:{task_id}"))
+        action_row.append(Button.inline("🗑 Delete", data=f"delete:{task_id}"))
         buttons.append(action_row)
 
-        buttons.append([Button.inline("« 返回列表", data="back_list")])
+        buttons.append([Button.inline("« Back to List", data="back_list")])
         await event.edit(text, buttons=buttons)
 
     @bot.on(events.CallbackQuery(pattern=rb"task:(\d+)"))
@@ -999,8 +1087,8 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
         if t["status"] == "running":
             await _stop_running_task(t)
         await models.update_task_status(db, task_id, "paused")
-        logger.info("任务 #%s 已暂停", task_id)
-        await event.answer(f"⏸ 任务 #{task_id} 已暂停")
+        logger.info("Task #%s paused", task_id)
+        await event.answer(f"⏸ Task #{task_id} paused")
         await _show_task_detail(event, task_id)
 
     @bot.on(events.CallbackQuery(pattern=rb"resume:(\d+)"))
@@ -1018,7 +1106,7 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                 t["source_chat_id"], t["source_topic_id"]
             )
             if not ok:
-                alert_text = truncate(reason.replace("\n", " "), 80) if reason else "UserBot 未加入源，无法恢复"
+                alert_text = truncate(reason.replace("\n", " "), 80) if reason else "UserBot has not joined the source; cannot resume"
                 await event.answer(alert_text, alert=True)
                 await _show_task_detail(event, task_id)
                 return
@@ -1028,8 +1116,8 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                 task_id, t["source_chat_id"], t["target_chat_id"],
                 t["mode"], t["source_topic_id"], t["target_topic_id"])
 
-            logger.info("监控任务 #%s 已恢复", task_id)
-            await event.answer(f"▶️ 监控任务 #{task_id} 已恢复")
+            logger.info("Monitor task #%s resumed", task_id)
+            await event.answer(f"▶️ Monitor task #{task_id} resumed")
             await _show_task_detail(event, task_id)
 
         elif t["type"] == "sync_restricted":
@@ -1043,8 +1131,8 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                 notify_topic_id=t["target_topic_id"],
             ))
             _sync_tasks[task_id] = task
-            logger.info("受限同步任务 #%s 已恢复", task_id)
-            await event.answer(f"▶️ 受限同步任务 #{task_id} 已恢复")
+            logger.info("Restricted sync task #%s resumed", task_id)
+            await event.answer(f"▶️ Restricted sync task #{task_id} resumed")
             await _show_task_detail(event, task_id)
 
         elif t["type"] == "sync":
@@ -1058,12 +1146,12 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                 notify_topic_id=t["target_topic_id"],
             ))
             _sync_tasks[task_id] = task
-            logger.info("同步任务 #%s 已恢复", task_id)
-            await event.answer(f"▶️ 同步任务 #{task_id} 已恢复")
+            logger.info("Sync task #%s resumed", task_id)
+            await event.answer(f"▶️ Sync task #{task_id} resumed")
             await _show_task_detail(event, task_id)
 
         else:
-            await event.answer("未知任务类型，无法恢复", alert=True)
+            await event.answer("Unknown task type; cannot resume", alert=True)
 
     @bot.on(events.CallbackQuery(pattern=rb"delete:(\d+)"))
     async def on_delete(event):
@@ -1079,8 +1167,8 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
             await _stop_running_task(t)
 
         await models.update_task_status(db, task_id, "completed")
-        logger.info("任务 #%s 已删除", task_id)
-        await event.answer(f"🗑 任务 #{task_id} 已删除")
+        logger.info("Task #%s deleted", task_id)
+        await event.answer(f"🗑 Task #{task_id} deleted")
         await _refresh_list(event)
 
     @bot.on(events.CallbackQuery(pattern=rb"clear_all"))
@@ -1094,9 +1182,9 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
                 await _stop_running_task(t)
             await models.update_task_status(db, t["id"], "completed")
 
-        logger.info("已清空所有任务，共 %d 个", len(tasks))
-        await event.answer(f"🗑 已清空 {len(tasks)} 个任务")
-        await event.edit("📭 所有任务已清空", buttons=None)
+        logger.info("Cleared all tasks, total %d", len(tasks))
+        await event.answer(f"🗑 Cleared {len(tasks)} task(s)")
+        await event.edit("📭 All tasks cleared", buttons=None)
 
     @bot.on(events.CallbackQuery(pattern=rb"back_list"))
     async def on_back_list(event):
@@ -1105,32 +1193,154 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
         await _refresh_list(event)
 
     async def _refresh_list(event):
-        """刷新任务列表内联键盘。"""
+        """Refresh task list inline keyboard."""
         tasks = await models.get_all_active_tasks(db)
         if not tasks:
-            await event.edit("📭 没有活跃的任务", buttons=None)
+            await event.edit("📭 No active tasks", buttons=None)
             return
         buttons = await _build_task_buttons(tasks)
-        await event.edit("📋 任务列表（点击管理）:", buttons=buttons)
+        await event.edit("📋 Task List (click to manage):", buttons=buttons)
+
+    def _get_filter_cfg() -> dict:
+        return config.setdefault("forward_filter", {})
+
+    def _sync_caption_runtime(caption_mode: str, custom_caption: str) -> None:
+        for fwd in (forwarder, syncer.forwarder, monitor_manager.forwarder):
+            fwd.caption_mode = caption_mode
+            fwd.custom_caption = custom_caption
+            fwd.media.caption_mode = caption_mode
+            fwd.media.custom_caption = custom_caption
+
+    def _save_filter_to_config_yaml(filter_cfg: dict) -> None:
+        try:
+            with open("config.yaml", encoding="utf-8") as f:
+                disk_cfg = yaml.safe_load(f) or {}
+            disk_cfg["forward_filter"] = dict(filter_cfg)
+            with open("config.yaml", "w", encoding="utf-8") as f:
+                yaml.safe_dump(disk_cfg, f, allow_unicode=True, sort_keys=False)
+        except Exception as e:
+            logger.warning("Failed to persist forward_filter to config.yaml: %s", e)
+
+    def _render_settings_message() -> tuple[str, list]:
+        rl = _get_dynamic_rate_limit(config)
+        ff = _get_filter_cfg()
+        allowed = [str(x).strip().lower() for x in (ff.get("allowed_types") or []) if str(x).strip()]
+        caption_mode = str(ff.get("caption_mode", "original")).strip().lower()
+        custom_caption = str(ff.get("custom_caption", "") or "")
+
+        type_labels = [
+            ("video", "🎬 Video"),
+            ("document", "📄 File"),
+            ("photo", "🖼 Photo"),
+            ("text", "💬 Text"),
+        ]
+        selected_text = ", ".join(allowed) if allowed else "All (no filter)"
+        cap_preview = custom_caption if custom_caption else "(empty)"
+
+        text = (
+            "⚙️ Current Settings:\n\n"
+            "📌 Forward Filter:\n"
+            f"• Selected items: {selected_text}\n"
+            f"• Caption mode: {caption_mode}\n"
+            f"• Custom caption: {cap_preview}\n"
+            "  (Use `/setcaption <text>` to change custom caption)\n\n"
+            "⏱ Rate Limit:\n"
+            f"• batch_size: {rl.get('batch_size', 100)}\n"
+            f"• forward_interval: {rl.get('forward_interval', [2, 5])}\n"
+            f"• batch_pause_every: {rl.get('batch_pause_every', 50)}\n"
+            f"• batch_pause_time: {rl.get('batch_pause_time', [30, 60])}\n"
+            f"• flood_wait_multiplier: {rl.get('flood_wait_multiplier', 2)}\n"
+            f"• max_flood_wait: {rl.get('max_flood_wait', 300)}"
+        )
+
+        type_row = []
+        for key, label in type_labels:
+            mark = "✅ " if key in allowed else ""
+            type_row.append(Button.inline(f"{mark}{label}", data=f"cfg_type:{key}"))
+
+        all_mark = "✅ " if not allowed else ""
+        cap_row = []
+        for cmode, clabel in [("original", "📝 Original"), ("none", "🚫 No Caption"), ("custom", "✏️ Custom")]:
+            mark = "✅ " if caption_mode == cmode else ""
+            cap_row.append(Button.inline(f"{mark}{clabel}", data=f"cfg_cap:{cmode}"))
+
+        buttons = [
+            type_row[:2],
+            type_row[2:],
+            [Button.inline(f"{all_mark}🌐 All Types", data="cfg_type:all")],
+            cap_row,
+        ]
+        return text, buttons
 
     @bot.on(events.NewMessage(pattern=r"/settings(?:@\w+)?$"))
     async def on_settings(event):
         if not await _require_admin(event):
             return
 
-        rl = _get_dynamic_rate_limit(config)
+        text, buttons = _render_settings_message()
+        await event.reply(text, buttons=buttons)
+
+    @bot.on(events.CallbackQuery(pattern=rb"cfg_type:(\w+)"))
+    async def on_cfg_type(event):
+        if not await _require_admin(event, alert=True):
+            return
+        choice = event.pattern_match.group(1).decode()
+        ff = _get_filter_cfg()
+        if choice == "all":
+            ff["allowed_types"] = []
+        else:
+            current = [str(x).strip().lower() for x in (ff.get("allowed_types") or []) if str(x).strip()]
+            if choice in current:
+                current = [x for x in current if x != choice]
+            else:
+                current.append(choice)
+            ff["allowed_types"] = current
+        _save_filter_to_config_yaml(ff)
+        text, buttons = _render_settings_message()
+        try:
+            await event.edit(text, buttons=buttons)
+        except errors.MessageNotModifiedError:
+            pass
+        await event.answer("Updated selected items")
+
+    @bot.on(events.CallbackQuery(pattern=rb"cfg_cap:(\w+)"))
+    async def on_cfg_cap(event):
+        if not await _require_admin(event, alert=True):
+            return
+        cmode = event.pattern_match.group(1).decode()
+        ff = _get_filter_cfg()
+        ff["caption_mode"] = cmode
+        custom_caption = str(ff.get("custom_caption", "") or "")
+        _sync_caption_runtime(cmode, custom_caption)
+        _save_filter_to_config_yaml(ff)
+        text, buttons = _render_settings_message()
+        try:
+            await event.edit(text, buttons=buttons)
+        except errors.MessageNotModifiedError:
+            pass
+        await event.answer(f"Caption mode: {cmode}")
+
+    @bot.on(events.NewMessage(pattern=r"/setcaption(?:@\w+)?(?:\s+([\s\S]+))?$"))
+    async def on_set_caption(event):
+        if not await _require_admin(event):
+            return
+        new_caption = (event.pattern_match.group(1) or "").strip()
+        ff = _get_filter_cfg()
+        ff["custom_caption"] = new_caption
+        if new_caption:
+            ff["caption_mode"] = "custom"
+        cmode = str(ff.get("caption_mode", "original")).strip().lower()
+        _sync_caption_runtime(cmode, new_caption)
+        _save_filter_to_config_yaml(ff)
         await event.reply(
-            "⚙️ 当前限流配置:\n"
-            f"• batch_size: {rl.get('batch_size', 100)}\n"
-            f"• forward_interval: {rl.get('forward_interval', [2, 5])}\n"
-            f"• batch_pause_every: {rl.get('batch_pause_every', 50)}\n"
-            f"• batch_pause_time: {rl.get('batch_pause_time', [30, 60])}\n"
-            f"• flood_wait_multiplier: {rl.get('flood_wait_multiplier', 2)}\n"
-            f"• max_flood_wait: {rl.get('max_flood_wait', 300)}")
+            f"✅ Custom caption updated.\n"
+            f"• Caption mode: `{cmode}`\n"
+            f"• Custom caption: `{new_caption or '(empty)'}`"
+        )
 
     @bot.on(events.NewMessage(func=lambda e: e.is_private))
     async def on_private_link(event):
-        """私聊发链接，自动解析并返回内容。"""
+        """Resolve link sent in private chat and return the content."""
         if event.raw_text.startswith("/"):
             return
         if not allow_public and not is_admin(event.sender_id):
@@ -1143,28 +1353,28 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
 
         fetch_target = await _resolve_private_fetch_target(parsed, source_id)
         if not fetch_target:
-            await event.reply("❌ 无法获取频道的讨论群，评论消息无法解析")
+            await event.reply("❌ Unable to get the channel's discussion group; comment message cannot be resolved")
             return
 
-        # 多 UserBot 按顺序探测与鉴权
+        # Probe multiple UserBots in order and authenticate
         active_ub = userbot
         if userbot_manager:
             active_ub, err_msg = await userbot_manager.resolve_accessible_userbot(
                 fetch_target.chat_id, fetch_target.msg_id
             )
             if not active_ub:
-                await event.reply(f"❌ {err_msg or '所有配置的 UserBot 均未加入该私有频道/群组，无法访问'}")
+                await event.reply(f"❌ {err_msg or 'None of the configured UserBots have joined this private channel/group'}")
                 return
 
         source_desc = await _describe_source_for_display(source_id, parsed, client=active_ub)
         comment_info = f" comment={parsed.comment_id}" if parsed.comment_id else ""
         single_info = " [single]" if parsed.single else ""
         phone = getattr(active_ub, "_phone", "default")
-        logger.info("私聊解析: user=%s 源=%s msg=%s%s%s (UserBot: %s)",
+        logger.info("Private resolve: user=%s source=%s msg=%s%s%s (UserBot: %s)",
                     event.sender_id, source_desc, parsed.msg_id,
                     comment_info, single_info, phone)
 
-        # 预热 Bot 实体缓存，让策略1尽量命中
+        # Pre-warm Bot entity cache so Strategy 1 hits when possible
         await _pre_warm_bot_cache(parsed, source_id, fetch_target.chat_id)
 
         source_url = _build_source_url(event.raw_text, parsed, source_id)

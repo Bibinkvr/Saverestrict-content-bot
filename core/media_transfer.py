@@ -7,6 +7,7 @@ from telethon.tl import types
 from telethon.tl.types import DocumentAttributeVideo, Message, MessageMediaDocument
 
 from core.fast_telethon import fast_download_file, fast_upload_file
+from core.message_logic import resolve_caption
 
 logger = logging.getLogger("tg_forward_bot.media_transfer")
 
@@ -18,12 +19,16 @@ class MediaTransferHelper:
                  fast_transfer_connections: int = 4,
                  fast_transfer_min_size_mb: int = 10,
                  fast_download_connections: int | None = None,
-                 fast_upload_connections: int | None = None):
+                 fast_upload_connections: int | None = None,
+                 caption_mode: str = "original",
+                 custom_caption: str = ""):
         self.bot = bot
         self.userbot = userbot
         self.upload_part_size_kb = upload_part_size_kb
         self.download_part_size_kb = download_part_size_kb
         self.enable_fast_transfer = enable_fast_transfer
+        self.caption_mode = caption_mode
+        self.custom_caption = custom_caption
         default_conn = max(1, int(fast_transfer_connections))
         self.fast_transfer_connections = default_conn
         self.fast_download_connections = (
@@ -40,7 +45,7 @@ class MediaTransferHelper:
         self._large_download_lock = asyncio.Lock()
         self._large_upload_lock = asyncio.Lock()
         logger.info(
-            "[MediaTransfer] 初始化配置: enable_fast=%s, download_conn=%d, upload_conn=%d, min_size=%dMB",
+            "[MediaTransfer] Initialized: enable_fast=%s, download_conn=%d, upload_conn=%d, min_size=%dMB",
             self.enable_fast_transfer, self.fast_download_connections, self.fast_upload_connections, self.fast_transfer_min_size_mb
         )
 
@@ -71,7 +76,7 @@ class MediaTransferHelper:
 
     @classmethod
     def ensure_video_streaming(cls, msg: Message):
-        """若消息包含视频文档属性，确保其 supports_streaming 标志为 True。"""
+        """If the message contains video document attributes, ensure supports_streaming is True."""
         attrs = cls.get_document_attributes(msg)
         if not attrs:
             return
@@ -121,7 +126,7 @@ class MediaTransferHelper:
     def build_send_file_kwargs(self, msg: Message, reply_to: int | None,
                                thumb_path: str | None = None) -> dict:
         kwargs = {
-            "caption": msg.text or "",
+            "caption": resolve_caption(msg.text, self.caption_mode, self.custom_caption),
             "reply_to": reply_to,
             "part_size_kb": self.upload_part_size_kb,
         }
@@ -175,7 +180,7 @@ class MediaTransferHelper:
                 async with self._large_download_lock:
                     try:
                         logger.info(
-                            "[MediaTransfer] 尝试 FastTelethon 并发下载: msg_id=%s, 大小=%.2f MB (独占 %d 连接)",
+                            "[MediaTransfer] Trying FastTelethon concurrent download: msg_id=%s, size=%.2f MB (%d connections)",
                             msg.id, file_size / (1024 * 1024), self.fast_download_connections,
                         )
                         res_path = await fast_download_file(
@@ -189,7 +194,7 @@ class MediaTransferHelper:
                             return res_path
                     except Exception as e:
                         logger.warning(
-                            "[MediaTransfer] FastTelethon 并发下载失败，降级回原生下载: msg_id=%s, 错误: %s",
+                            "[MediaTransfer] FastTelethon concurrent download failed, falling back to native: msg_id=%s, err: %s",
                             msg.id, e,
                         )
                         if os.path.exists(path):
@@ -231,7 +236,7 @@ class MediaTransferHelper:
             return await ub.download_media(media, **kwargs)
 
     async def _fast_upload_if_needed(self, file_path):
-        """若单个文件满足并发上传条件则调用 fast_upload_file，否则返回原始输入。"""
+        """Use fast_upload_file if a single file meets concurrent upload criteria; otherwise return original input."""
         if (
             self.enable_fast_transfer
             and isinstance(file_path, str)
@@ -244,7 +249,7 @@ class MediaTransferHelper:
                 if file_size >= min_bytes:
                     async with self._large_upload_lock:
                         logger.info(
-                            "[MediaTransfer] 尝试 FastTelethon 并发上传: 文件=%s, 大小=%.2f MB (独占 %d 连接)",
+                            "[MediaTransfer] Trying FastTelethon concurrent upload: file=%s, size=%.2f MB (%d connections)",
                             os.path.basename(file_path), file_size / (1024 * 1024), self.fast_upload_connections,
                         )
                         input_file = await fast_upload_file(
@@ -256,7 +261,7 @@ class MediaTransferHelper:
                             return input_file
             except Exception as e:
                 logger.warning(
-                    "[MediaTransfer] FastTelethon 并发上传失败，降级回原生发送: 文件=%s, 错误: %s",
+                    "[MediaTransfer] FastTelethon concurrent upload failed, falling back to native: file=%s, err: %s",
                     os.path.basename(file_path), e,
                 )
         return file_path
@@ -267,29 +272,29 @@ class MediaTransferHelper:
         path: str,
         thumb_path: str | None = None,
     ):
-        """预处理相册项：
-        - 视频文件：上传缩略图并包装为带完整属性和封面的 InputMediaUploadedDocument，
-          同时复用 FastTelethon 进行大文件并发上传。
-        - 其他文件：按大小判定是否进行 FastTelethon 并发上传。
+        """Prepare an album media item:
+        - Video: upload thumbnail and wrap as InputMediaUploadedDocument with full attributes & cover,
+          reusing FastTelethon concurrent upload for large files.
+        - Other files: use FastTelethon concurrent upload if size threshold is met.
         """
         if not self.is_video_message(msg):
             return await self._fast_upload_if_needed(path)
 
         try:
-            # 1. 上传视频本体（大文件并发加速，小文件原生上传）
+            # 1. Upload video body (concurrent for large files, native for small)
             file_handle = await self._fast_upload_if_needed(path)
             if not isinstance(file_handle, (types.InputFile, types.InputFileBig)):
                 file_handle = await self.bot.upload_file(path)
 
-            # 2. 上传缩略图封面（若存在）
+            # 2. Upload thumbnail cover (if present)
             thumb_handle = None
             if thumb_path and os.path.isfile(thumb_path):
                 try:
                     thumb_handle = await self.bot.upload_file(thumb_path)
                 except Exception as e:
-                    logger.warning("[MediaTransfer] 上传相册视频封面失败: msg=%s err=%s", msg.id, e)
+                    logger.warning("[MediaTransfer] Failed to upload album video cover: msg=%s err=%s", msg.id, e)
 
-            # 3. 提取并保留原始视频属性（宽高、时长、流式播放等）
+            # 3. Extract and preserve original video attributes (dimensions, duration, streaming)
             self.ensure_video_streaming(msg)
             raw_attrs = self.get_document_attributes(msg)
             attrs = list(raw_attrs) if raw_attrs else []
@@ -314,7 +319,7 @@ class MediaTransferHelper:
                     mime_type = doc.mime_type
 
             logger.info(
-                "[MediaTransfer] 相册视频成功组装封面与属性: msg_id=%s, 文件=%s, 携带封面=%s",
+                "[MediaTransfer] Album video cover & attributes assembled: msg_id=%s, file=%s, has_cover=%s",
                 msg.id, os.path.basename(path), bool(thumb_handle),
             )
 
@@ -326,7 +331,7 @@ class MediaTransferHelper:
             )
         except Exception as e:
             logger.warning(
-                "[MediaTransfer] 组装相册视频封面/属性异常，降级发送裸文件: msg_id=%s, err=%s",
+                "[MediaTransfer] Failed to assemble album video cover/attributes, falling back to raw file: msg_id=%s, err=%s",
                 msg.id, e,
             )
             return await self._fast_upload_if_needed(path)
@@ -342,7 +347,7 @@ class MediaTransferHelper:
                 file_to_send.append(prepared)
             if accelerated_count > 0:
                 logger.info(
-                    "[MediaTransfer] 相册文件上传预处理完成: 总数=%d, FastTelethon并发加速数=%d",
+                    "[MediaTransfer] Album upload preparation complete: total=%d, FastTelethon_accelerated=%d",
                     len(file), accelerated_count,
                 )
         else:

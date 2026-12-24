@@ -1,4 +1,4 @@
-"""数据库操作方法，封装 tasks 和 message_map 的 CRUD。"""
+"""Database operations encapsulating CRUD for tasks and message_map."""
 from db.database import Database
 
 

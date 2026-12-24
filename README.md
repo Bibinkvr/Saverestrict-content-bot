@@ -7,12 +7,14 @@ A Telethon-based Telegram message forwarding tool with a **Bot + UserBot** dual-
 ## Features
 
 - **Link Parsing** — Send a `t.me/...` link in private chat to trigger forwarding; supports public/private channels, groups, comments, and forum topics (optional `[Source Link](url)` footer via `append_source_link`)
-- **Historical Sync** — `/sync` pulls past messages with resumable progress tracking; restricted messages are automatically forwarded via Takeout inline
+- **Historical Sync** — `/sync` pulls past messages with resumable progress tracking, initial rate-limit ETA, and live elapsed/ETA updates; restricted messages are automatically forwarded via Takeout inline
+- **Target Routing** — `/sync`, `/syncrestrictedmsg`, `/takeout`, and `/monitor` accept an optional `[target]` (`@username`, `t.me/...` link, or numeric chat ID) so you can forward into any target channel from private chat
+- **Media Filter & Caption Control** — Filter by `allowed_types` (`video`, `document`/`file`, `photo`, `text`) and strip or replace captions (`original`, `none`, `custom`) via `config.yaml` or interactive `/settings` buttons & `/setcaption`
 - **Restricted Message Export** — `/syncrestrictedmsg` re-exports restricted messages in bulk and `/takeout` resolves a single restricted post/album via Telegram's Takeout API
 - **Real-Time Monitoring** — `/monitor` watches for new messages and forwards them automatically
 - **Multi-UserBot Pool & Auto-Reconnect** — Configure multiple accounts under `phones`; probes private sources in priority order and auto-reconnects offline/stale clients before probing
 - **High-Speed Transfer** — FastTelethon multi-connection concurrent download/upload acceleration plus `cryptg` C/Rust AES encryption
-- **Graceful Degradation** — Bot direct → UserBot-assisted → download & re-upload → failure marker `#fail2forward`
+- **Graceful Degradation** — Bot direct → UserBot-assisted (with UserBot server-side copy fallback for private unrestricted sources) → download & re-upload → failure marker `#fail2forward`
 - **Album-Aware** — Sends media groups as a batch first, falls back to per-message on failure
 - **Hard-Block Filtering** — Automatically skips globally restricted content (`platform=all`); platform-specific restrictions are still forwarded
 - **Dual Mode** — Supports both `copy` (default) and `forward` transfer modes
@@ -90,20 +92,25 @@ See [`config.example.yaml`](config.example.yaml) for full comments:
 - **Multi-UserBot (`phones`)**: Ordered list of phone numbers (backward compatible with single `phone`). Private chats/channels are probed top-to-bottom; the first accessible account is used, with automatic reconnect if a client is disconnected or stale.
 - **Transfer Acceleration (`transfer`)**: Controls FastTelethon concurrent connections (`fast_download_connections`, `fast_upload_connections`, `fast_transfer_min_size_mb`, `album_download_concurrency`, `upload_part_size_kb`, `download_part_size_kb`) alongside `cryptg`.
 - **Link Resolution Toggles**: `allow_public_resolve` allows non-admins to resolve links in private chat; `append_source_link` appends `[Source Link](url)` to resolved messages.
+- **Forward Filter & Captions (`forward_filter`)**:
+  - `allowed_types`: list of allowed types (`video`, `document`/`file`, `photo`, `text`), or `[]` for all.
+  - `caption_mode`: `"original"` (keep source caption), `"none"` (strip caption), or `"custom"` (use `custom_caption`).
+  - `custom_caption`: custom caption text when `caption_mode` is `"custom"`.
 
 ## Commands
 
-| Command                       | Description                                                                                        |
-| ----------------------------- | -------------------------------------------------------------------------------------------------- |
-| `/sync <link> [--forward]`    | Sync historical messages to the current chat; restricted messages are forwarded via Takeout inline |
-| `/syncrestrictedmsg <link>`   | Re-export only restricted messages to the current chat via Takeout                                 |
-| `/takeout <link>`             | Resolve and export a single restricted message or album via Takeout (also works by replying)       |
-| `/monitor <link> [--forward]` | Monitor new messages and forward to the current chat (UserBot must have joined the source)         |
-| `/list`                       | Task management: pause / resume / delete / clear                                                   |
-| `/settings`                   | View rate-limit configuration                                                                      |
-| `/start` · `/help`            | Startup guide and help                                                                             |
+| Command                                | Description                                                                                             |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `/sync <link> [target] [--forward]`    | Sync historical messages to current chat or `[target]`; shows ETA; restricted messages use Takeout      |
+| `/syncrestrictedmsg <link> [target]`   | Re-export only restricted messages to current chat or `[target]` via Takeout                            |
+| `/takeout <link> [target]`             | Resolve and export a single restricted message or album via Takeout (also works by replying)            |
+| `/monitor <link> [target] [--forward]` | Monitor new messages and forward to current chat or `[target]` (UserBot must have joined the source)   |
+| `/list`                                | Task management: pause / resume / delete / clear                                                        |
+| `/settings`                            | View rate-limit settings and toggle allowed item types / caption mode interactively                     |
+| `/setcaption <text>`                   | Set custom caption text (switches `caption_mode` to `custom` and persists to `config.yaml`)             |
+| `/start` · `/help`                     | Startup guide and help                                                                                  |
 
-Sending a `t.me/...` link in a private chat with the bot triggers parsing and forwarding.
+`[target]` is optional (defaults to the current chat/topic) and accepts `@channel`, `https://t.me/channel`, `https://t.me/c/123456` (or `/topic_id`), or a numeric chat ID (`-100...`). Sending a `t.me/...` link in a private chat with the bot triggers parsing and forwarding.
 
 ## Source Access Requirements
 
@@ -122,8 +129,8 @@ Sending a `t.me/...` link in a private chat with the bot triggers parsing and fo
 The runtime always attempts strategies in order, falling back automatically on failure:
 
 1. **Bot Direct** — Lowest cost; preferred when Bot can read the source
-2. **UserBot-Assisted** — UserBot reads the source, Bot delivers
-3. **Download & Re-upload** — UserBot downloads media, Bot re-uploads (used when content is protected or forwarding is restricted)
+2. **UserBot-Assisted** — UserBot reads the source and Bot delivers; if Bot lacks source access on a private unrestricted channel, falls back to UserBot server-side copy when UserBot can post to the target
+3. **Download & Re-upload** — UserBot downloads media, Bot re-uploads (used when content is protected or UserBot cannot post directly to target)
 4. **Failure Marker** — Sends `#fail2forward` when all strategies are exhausted
 
 > **Note:** "Strategy 1 succeeded" in logs means the first-tier attempt succeeded — in `copy` mode this may internally use `send_message` / `send_file`. Comment links (`?comment=`) point to the linked discussion group, which may be private even if the original post is public.

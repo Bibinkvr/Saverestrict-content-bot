@@ -104,7 +104,7 @@ class TestUserBotManager(unittest.IsolatedAsyncioTestCase):
 
         resolved, err = await mgr.resolve_accessible_userbot(-1002306348030, msg_id=192279)
         self.assertIsNone(resolved)
-        self.assertIn("未加入该私有频道/群组", err)
+        self.assertIn("have joined or have access to this private channel/group", err)
 
     async def test_resolve_auto_reconnects_disconnected_client(self):
         config = {"phones": ["+85257985979", "+8613148368821"]}
@@ -182,7 +182,7 @@ class TestUserBotManager(unittest.IsolatedAsyncioTestCase):
 
         resolved, err = await mgr.resolve_accessible_userbot(-1002674395241, msg_id=156845)
         self.assertIsNone(resolved)
-        self.assertIn("连接异常或重连失败", err)
+        self.assertIn("connection or reconnect errors", err)
         # 第 1 轮建连失败后，第 2 轮不再对同一离线客户端重复尝试建连
         client2.connect.assert_awaited_once()
 

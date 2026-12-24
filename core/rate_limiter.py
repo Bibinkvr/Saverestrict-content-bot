@@ -1,4 +1,4 @@
-"""全局速率限制器，控制转发频率，防止触发 FloodWaitError。"""
+"""Global rate limiter to control forwarding pace and avoid FloodWaitError."""
 import asyncio
 import random
 import yaml
@@ -22,15 +22,15 @@ class RateLimiter:
         self.max_flood_wait = rl.get("max_flood_wait", 300)
 
         self._count = 0
-        self._interval_scale = 1.0  # FloodWait 后翻倍
+        self._interval_scale = 1.0  # Multiplied after FloodWait
         self._lock = asyncio.Lock()
 
     def _current_limits(self) -> dict:
-        """读取最新限流配置（支持运行时热更新 config.yaml）。"""
+        """Read latest rate limit config (supports hot-reloading config.yaml at runtime)."""
         return _get_dynamic_rate_limit(self.fallback_config)
 
     async def wait(self):
-        """每次转发前调用，自动控制速率。"""
+        """Called before each forward to throttle rate automatically."""
         async with self._lock:
             rl = self._current_limits()
             forward_interval = rl.get("forward_interval", self.forward_interval)
@@ -40,7 +40,7 @@ class RateLimiter:
             self.max_flood_wait = rl.get("max_flood_wait", self.max_flood_wait)
 
             self._count += 1
-            # 批次休息
+            # Batch pause
             if self._count % batch_pause_every == 0:
                 pause = random.uniform(*batch_pause_time)
                 await asyncio.sleep(pause)
@@ -49,9 +49,9 @@ class RateLimiter:
                 await asyncio.sleep(interval)
 
     def on_flood_wait(self):
-        """遇到 FloodWait 后调用，增大间隔。"""
+        """Called on FloodWait to increase the interval."""
         self._interval_scale *= self.flood_wait_multiplier
 
     def reset_scale(self):
-        """重置间隔倍率。"""
+        """Reset interval multiplier."""
         self._interval_scale = 1.0

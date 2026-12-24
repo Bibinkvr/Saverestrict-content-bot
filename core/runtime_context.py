@@ -1,4 +1,4 @@
-"""构建转发运行时依赖，减少 Syncer/Monitor 初始化重复。"""
+"""Build forwarding runtime dependencies to reduce Syncer/Monitor init duplication."""
 from dataclasses import dataclass
 
 from telethon import TelegramClient
