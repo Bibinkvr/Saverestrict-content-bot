@@ -110,6 +110,21 @@ See [`config.example.yaml`](config.example.yaml) for full comments:
 
 `[target]` is optional (defaults to the current chat/topic) and accepts `@channel`, `https://t.me/channel`, `https://t.me/c/123456` (or `/topic_id`), or a numeric chat ID (`-100...`). Sending a `t.me/...` link in a private chat with the bot triggers parsing and forwarding.
 
+### Highlighted Features
+
+1. **Media Type Filtering (`forward_filter.allowed_types`)**
+   Filter forwarded messages across `/sync`, `/syncrestrictedmsg`, and `/monitor` to specific types (`video`, `document`/`file`, `photo`, `text`), or leave `[]` to forward everything. Toggle interactively in `/settings` or configure in `config.yaml`:
+   ```yaml
+   forward_filter:
+     allowed_types: ["video", "document"]
+   ```
+2. **Caption Stripping & Custom Captions (`forward_filter.caption_mode` / `custom_caption`)**
+   Choose `"original"` (keep source caption), `"none"` (strip all captions), or `"custom"` (apply `custom_caption`). When `"none"` or `"custom"` is active, native `drop_author` forwarding is automatically bypassed so captions are stripped or replaced on every message. Configure via `/settings`, `/setcaption <text>`, or `config.yaml`.
+3. **Estimated Time (ETA) & Elapsed Reporting**
+   `/sync` posts an initial rate-limit baseline ETA right after scanning (`📊 Scan complete ... Estimated time: ~...`), and both `/sync` (every 50 forwarded messages) and `/syncrestrictedmsg` (per batch) post live `⏱ Elapsed | ETA` updates based on actual throughput.
+4. **Strategy 2 UserBot Server-Side Copy Fallback**
+   For private unrestricted source channels where the Bot is not a member, Strategy 2 automatically falls back to UserBot server-side copying (zero download/upload) whenever the UserBot has permission to post in the target channel, avoiding slow Strategy 3 download + re-upload cycles.
+
 ## Source Access Requirements
 
 | Source Type             | UserBot for `/sync`                | UserBot for `/monitor`                | UserBot for `/syncrestrictedmsg` & `/takeout` |
