@@ -291,8 +291,16 @@ class RestrictedSyncer(SyncComponentBase):
         active_userbot = await self.get_active_userbot(source_chat_id, userbot)
         phone = getattr(active_userbot, "_phone", "default")
 
-        async def _notify(text: str) -> None:
-            await self._notify(notify_chat_id, notify_topic_id, notify_reply_to_msg_id, text)
+        async def _notify(text: str):
+            return await self._notify(notify_chat_id, notify_topic_id, notify_reply_to_msg_id, text)
+
+        progress_msg = None
+
+        async def _update_progress(text: str):
+            nonlocal progress_msg
+            progress_msg = await self._upsert_progress(
+                progress_msg, notify_chat_id, notify_topic_id, notify_reply_to_msg_id, text
+            )
 
         logger.info(
             "Restricted sync task #%s started: source=%s topic=%s (UserBot: %s)",
@@ -300,7 +308,7 @@ class RestrictedSyncer(SyncComponentBase):
         )
 
         # Stage 1: scan and collect restricted message IDs
-        await _notify("🔍 Scanning source messages for restricted content...")
+        await _update_progress("🔍 Scanning source messages for restricted content...")
         restricted_ids, total_scanned = await self._collect_restricted_ids(
             task_id, source_chat_id, source_topic_id, _notify, userbot=active_userbot
         )
@@ -311,10 +319,10 @@ class RestrictedSyncer(SyncComponentBase):
         if not restricted_ids:
             if self._cancel_flags.get(task_id):
                 await models.update_task_status(self.db, task_id, "paused")
-                await _notify("⏸ Restricted sync paused")
+                await _update_progress("⏸ Restricted sync paused")
             else:
                 await models.update_task_status(self.db, task_id, "completed")
-                await _notify(
+                await _update_progress(
                     f"✅ Scan complete: {total_scanned} message(s)\n"
                     f"No restricted messages found; nothing to sync"
                 )
@@ -322,7 +330,7 @@ class RestrictedSyncer(SyncComponentBase):
 
         total = len(restricted_ids)
         logger.info("Restricted sync #%s scanned %d message(s), found %d restricted", task_id, total_scanned, total)
-        await _notify(
+        await _update_progress(
             f"📋 Scan complete: {total_scanned} message(s)\n"
             f"• Restricted messages: {total}\n"
             f"Starting Takeout session..."
@@ -339,8 +347,9 @@ class RestrictedSyncer(SyncComponentBase):
                 for i in range(0, total, batch_size):
                     if self._cancel_flags.get(task_id):
                         await models.update_task_status(self.db, task_id, "paused")
-                        await _notify(
-                            f"⏸ Restricted sync paused, completed {total_success}/{total}"
+                        await _update_progress(
+                            f"⏸ Restricted sync paused: {total_success}/{total}\n"
+                            f"{self._build_progress_bar(total_success, total)}"
                         )
                         return
 
@@ -358,14 +367,15 @@ class RestrictedSyncer(SyncComponentBase):
                         elapsed = time.monotonic() - sync_start
                         eta_secs = self._estimate_eta_seconds(processed, total, elapsed)
                         eta_str = self._format_duration(eta_secs) if eta_secs is not None else "calculating..."
-                        await _notify(
-                            f"📊 Restricted sync progress: {total_success}/{total}\n"
+                        await _update_progress(
+                            f"📊 Restricted sync: {total_success}/{total}\n"
+                            f"{self._build_progress_bar(processed, total)}\n"
                             f"⏱ Elapsed: {self._format_duration(elapsed)} | ETA: ~{eta_str}"
                         )
         except Exception as e:
             logger.error("Restricted sync #%s Takeout session error: %s", task_id, e)
             await models.update_task_status(self.db, task_id, "failed")
-            await _notify(
+            await _update_progress(
                 f"❌ Restricted sync #{task_id} Takeout session error: {e}\n"
                 f"• Succeeded: {total_success}\n"
                 f"• Failed: {total_fail}"
@@ -374,8 +384,9 @@ class RestrictedSyncer(SyncComponentBase):
 
         await models.update_task_status(self.db, task_id, "completed")
         logger.info("Restricted sync #%s completed: succeeded=%d failed=%d", task_id, total_success, total_fail)
-        await _notify(
+        await _update_progress(
             f"✅ Restricted message sync completed\n"
+            f"{self._build_progress_bar(total_success, total)}\n"
             f"• Total source messages: {total_scanned}\n"
             f"• Restricted messages: {total}\n"
             f"• Forwarded via Takeout: {total_success}\n"

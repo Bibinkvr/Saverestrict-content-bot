@@ -214,9 +214,17 @@ class Syncer(ForwardingComponent):
         task = await models.get_task(self.db, task_id)
         offset_id = task["last_synced_msg_id"] if task else 0
 
-        async def _notify(text: str) -> None:
-            await self._notify(
+        async def _notify(text: str):
+            return await self._notify(
                 notify_chat_id, notify_topic_id, notify_reply_to_msg_id, text,
+            )
+
+        progress_msg = None
+
+        async def _update_progress(text: str):
+            nonlocal progress_msg
+            progress_msg = await self._upsert_progress(
+                progress_msg, notify_chat_id, notify_topic_id, notify_reply_to_msg_id, text
             )
 
         logger.info("Sync task #%s started: source=%s topic=%s offset=%s",
@@ -268,7 +276,7 @@ class Syncer(ForwardingComponent):
         batch_pause = rl_cfg.get("batch_pause_time", [30, 60])
         avg_pause = (float(batch_pause[0]) + float(batch_pause[1])) / 2 if len(batch_pause) >= 2 else 45.0
         est_secs = len(units) * avg_interval + (len(units) // batch_every) * avg_pause
-        await _notify(
+        await _update_progress(
             f"📊 Scan complete: {total} message(s) ({len(units)} unit(s))"
             f"\n• Restricted: {restricted_messages} (will forward via Takeout)"
             f"\n• Regular: {max(total - restricted_messages, 0)}"
@@ -281,7 +289,10 @@ class Syncer(ForwardingComponent):
             for kind, source_ids in units:
                 if self._cancel_flags.get(task_id):
                     await models.update_task_status(self.db, task_id, "paused")
-                    await _notify(f"⏸ Sync paused, completed {total_forwarded}/{total}")
+                    await _update_progress(
+                        f"⏸ Sync paused: {total_forwarded}/{total}\n"
+                        f"{self._build_progress_bar(total_forwarded, total)}"
+                    )
                     return
 
                 is_restricted, restricted_field = restriction_cache.get(
@@ -340,13 +351,15 @@ class Syncer(ForwardingComponent):
                     elapsed = time.monotonic() - sync_start
                     eta_secs = self._estimate_eta_seconds(total_forwarded, total, elapsed)
                     eta_str = self._format_duration(eta_secs) if eta_secs is not None else "calculating..."
+                    bar = self._build_progress_bar(total_forwarded, total)
                     logger.info(
                         "Sync task #%s progress: %d/%d (elapsed=%s, eta=%s)",
                         task_id, total_forwarded, total,
                         self._format_duration(elapsed), eta_str,
                     )
-                    await _notify(
-                        f"📊 Sync progress: {total_forwarded}/{total}\n"
+                    await _update_progress(
+                        f"📊 Syncing: {total_forwarded}/{total}\n"
+                        f"{bar}\n"
                         f"⏱ Elapsed: {self._format_duration(elapsed)} | ETA: ~{eta_str}"
                     )
         finally:
@@ -358,8 +371,9 @@ class Syncer(ForwardingComponent):
         restricted_line = f"\n• Restricted (Takeout): {restricted_success} succeeded"
         if restricted_fail:
             restricted_line += f", {restricted_fail} failed"
-        await _notify(
+        await _update_progress(
             "✅ Sync completed"
+            f"\n{self._build_progress_bar(total_forwarded, total)}"
             f"\n• Forwarded: {total_forwarded}"
             f"{restricted_line}"
             f"\n• Other failures: {failed_units} unit(s)"

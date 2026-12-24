@@ -56,15 +56,47 @@ class SyncComponentBase:
         notify_topic_id: int | None,
         notify_reply_to_msg_id: int | None,
         text: str,
-    ) -> None:
+    ):
         if not notify_chat_id:
-            return
+            return None
         reply_to = notify_reply_to_msg_id if notify_reply_to_msg_id else notify_topic_id
-        await self.bot.send_message(
+        return await self.bot.send_message(
             notify_chat_id,
             text,
             reply_to=reply_to if reply_to else None,
         )
+
+    async def _upsert_progress(
+        self,
+        progress_msg,
+        notify_chat_id: int | None,
+        notify_topic_id: int | None,
+        notify_reply_to_msg_id: int | None,
+        text: str,
+    ):
+        """Edit an existing progress message in-place, or send a new one if none exists."""
+        if not notify_chat_id:
+            return None
+        if progress_msg is not None:
+            try:
+                return await progress_msg.edit(text)
+            except errors.MessageNotModifiedError:
+                return progress_msg
+            except Exception:
+                pass
+        return await self._notify(
+            notify_chat_id, notify_topic_id, notify_reply_to_msg_id, text
+        )
+
+    @staticmethod
+    def _build_progress_bar(done: int, total: int, width: int = 12) -> str:
+        """Render a compact text progress bar like '[██████░░░░░░] 50.0%'."""
+        if total <= 0:
+            return f"[{'░' * width}] 0.0%"
+        ratio = max(0.0, min(1.0, done / total))
+        filled = int(round(ratio * width))
+        bar = "█" * filled + "░" * (width - filled)
+        return f"[{bar}] {ratio * 100:.1f}%"
 
     @staticmethod
     def _format_duration(seconds: float) -> str:
