@@ -11,17 +11,17 @@ reports/
 /reports/
 *.jsonl
 
-# 虚拟环境与 Python 缓存
+# Virtual environments and Python cache
 venv/
 .venv/
 
-# 数据库与日志
+# Databases and logs
 *.db
 *.db-shm
 *.db-wal
 *.log
 
-# IDE / 工具缓存与临时目录
+# IDE / tool caches and temp directories
 .idea/
 .vscode/
 .pytest_cache/

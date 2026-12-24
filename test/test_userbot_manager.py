@@ -49,12 +49,12 @@ class TestUserBotManager(unittest.IsolatedAsyncioTestCase):
         mgr.clients = [client1, client2]
         mgr._client_phone_map = {client1: "+8613800138001", client2: "+8613800138000"}
 
-        # 探测特定消息
+        # Probe specific message
         resolved, err = await mgr.resolve_accessible_userbot(-1002306348030, msg_id=192279)
         self.assertEqual(resolved, client1)
         self.assertIsNone(err)
 
-        # 验证按顺序：client1 命中后，client2 绝不应被调用
+        # Verify order: once client1 hits, client2 must never be called
         client1.get_input_entity.assert_awaited_once_with(-1002306348030)
         client1.get_messages.assert_awaited_once_with(-1002306348030, ids=192279)
         client2.get_input_entity.assert_not_called()
@@ -64,12 +64,12 @@ class TestUserBotManager(unittest.IsolatedAsyncioTestCase):
         config = {"phones": ["+8613800138001", "+8613800138000"]}
         mgr = UserBotManager(config)
 
-        # Client 1: 本地 Session 查不到该私有群实体
+        # Client 1: private group entity not in local session
         client1 = MagicMock()
         client1.get_input_entity = AsyncMock(side_effect=ValueError("Could not find input entity"))
         client1.get_dialogs = AsyncMock()
 
-        # Client 2: 本地存在实体且鉴权成功
+        # Client 2: local entity exists and passes access check
         client2 = MagicMock()
         client2.get_input_entity = AsyncMock(return_value="peer2")
         client2.get_messages = AsyncMock(return_value=MagicMock(id=192279))
@@ -81,7 +81,7 @@ class TestUserBotManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolved, client2)
         self.assertIsNone(err)
 
-        # 验证 client1 先被检查，失败后顺序进入 client2
+        # Verify client1 is checked first, then client2 on failure
         client1.get_input_entity.assert_awaited_once_with(-1002306348030)
         client2.get_input_entity.assert_awaited_once_with(-1002306348030)
         client2.get_messages.assert_awaited_once_with(-1002306348030, ids=192279)
@@ -90,7 +90,7 @@ class TestUserBotManager(unittest.IsolatedAsyncioTestCase):
         config = {"phones": ["+8613800138001", "+8613800138000"]}
         mgr = UserBotManager(config)
 
-        # 两个客户端均未加群
+        # Neither client has joined the group
         client1 = MagicMock()
         client1.get_input_entity = AsyncMock(side_effect=ValueError("Could not find input entity"))
         client1.get_dialogs = AsyncMock()
@@ -183,7 +183,7 @@ class TestUserBotManager(unittest.IsolatedAsyncioTestCase):
         resolved, err = await mgr.resolve_accessible_userbot(-1002674395241, msg_id=156845)
         self.assertIsNone(resolved)
         self.assertIn("connection or reconnect errors", err)
-        # 第 1 轮建连失败后，第 2 轮不再对同一离线客户端重复尝试建连
+        # After Round 1 connect fails, Round 2 does not retry the same offline client
         client2.connect.assert_awaited_once()
 
     async def test_concurrent_resolve_reconnects_once(self):

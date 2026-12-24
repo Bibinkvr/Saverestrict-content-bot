@@ -20,7 +20,7 @@ from telethon import types
 
 class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
     def test_clamp_connections(self):
-        """测试并发连接数仅约束下限（>=1），不设硬编码上限。"""
+        """Test clamp_connections enforces lower bound (>=1) without a hardcoded upper bound."""
         self.assertEqual(clamp_connections(1), 1)
         self.assertEqual(clamp_connections(0), 1)
         self.assertEqual(clamp_connections(-5), 1)
@@ -32,31 +32,31 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(clamp_connections(None), 4)
 
     async def test_small_file_rejection(self):
-        """测试小文件 (< 10MB) 及空文件被拦截并抛出 ValueError。"""
+        """Test small (<10MB) and empty files are rejected with ValueError."""
         mock_client = MagicMock()
         mock_client.session.dc_id = 2
 
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = os.path.join(tmpdir, "small.bin")
 
-            # 0 字节
+            # 0 bytes
             with self.assertRaises(ValueError):
                 await fast_download_file(mock_client, MagicMock(), out_path, file_size=0)
 
-            # 5 MB (小于 10MB 阈值)
+            # 5 MB (below 10MB threshold)
             with self.assertRaises(ValueError):
                 await fast_download_file(
                     mock_client, MagicMock(), out_path, file_size=5 * 1024 * 1024
                 )
 
-            # 上传小文件拦截
+            # Reject small file upload
             with open(out_path, "wb") as f:
                 f.write(b"a" * 1024)
             with self.assertRaises(ValueError):
                 await fast_upload_file(mock_client, out_path)
 
     async def test_fast_download_same_dc(self):
-        """测试同 DC 下载：直接使用 session.auth_key 连接，不调用 _borrow_exported_sender。"""
+        """Test same-DC download: uses session.auth_key directly without calling _borrow_exported_sender."""
         mock_client = MagicMock()
         mock_client.session.dc_id = 2
         mock_client.session.auth_key = b"my_auth_key"
@@ -99,19 +99,19 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, out_path)
             self.assertTrue(os.path.exists(out_path))
             self.assertEqual(os.path.getsize(out_path), test_file_size)
-            # 同 DC 不应调用 _borrow_exported_sender
+            # Same-DC should not call _borrow_exported_sender
             mock_client._borrow_exported_sender.assert_not_called()
-            # 4 个 sender 均安全断开
+            # All 4 senders disconnected safely
             self.assertEqual(len(disconnected_senders), 4)
 
     async def test_fast_download_cross_dc(self):
-        """测试异地 DC 下载：首个连接调用 _borrow_exported_sender，其余复用 auth_key。"""
+        """Test cross-DC download: first connection borrows via _borrow_exported_sender, others reuse auth_key."""
         mock_client = MagicMock()
-        mock_client.session.dc_id = 2  # 本地在 DC 2
+        mock_client.session.dc_id = 2  # Local is on DC 2
         mock_client._get_dc = AsyncMock(return_value=MagicMock(ip_address="127.0.0.1", port=443, id=5))
         mock_client._connection = MagicMock()
 
-        # 模拟被借调的首个 sender
+        # Mock first borrowed sender
         mock_borrowed = AsyncMock()
         mock_borrowed.auth_key = b"exported_auth_key_dc5"
         mock_res = MagicMock()
@@ -123,7 +123,7 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
 
         test_file_size = 12 * 1024 * 1024
         mock_location = MagicMock()
-        mock_location.dc_id = 5  # 文件在异地 DC 5
+        mock_location.dc_id = 5  # File is on remote DC 5
         mock_location.size = test_file_size
 
         disconnected_senders = []
@@ -155,14 +155,14 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(result, out_path)
             self.assertTrue(os.path.exists(out_path))
-            # 首个连接借调并归还
+            # First connection borrowed and returned
             mock_client._borrow_exported_sender.assert_awaited_once_with(5)
             mock_client._return_exported_sender.assert_awaited_once_with(mock_borrowed)
-            # 另外 3 个额外建立的连接安全断开
+            # Other 3 extra connections disconnected safely
             self.assertEqual(len(disconnected_senders), 3)
 
     async def test_fast_upload_same_dc_success(self):
-        """测试同 DC 上传（核心修复场景）：使用本地 auth_key，不触发 ExportAuthorizationRequest。"""
+        """Test same-DC upload: uses local auth_key without triggering ExportAuthorizationRequest."""
         mock_client = MagicMock()
         mock_client.session.dc_id = 5
         mock_client.session.auth_key = b"bot_auth_key"
@@ -199,13 +199,13 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(input_file, types.InputFileBig)
             self.assertEqual(input_file.name, "video.mp4")
             self.assertEqual(input_file.parts, (test_file_size + PART_SIZE - 1) // PART_SIZE)
-            # 同 DC 上传绝不调用 _borrow_exported_sender（避开 Telegram 报错）
+            # Same-DC upload must never call _borrow_exported_sender
             mock_client._borrow_exported_sender.assert_not_called()
-            # 4 条连接全部安全断开
+            # All 4 connections disconnected safely
             self.assertEqual(len(disconnected_senders), 4)
 
     async def test_fast_upload_error_cleanup(self):
-        """测试并发上传发生异常时，所有连接全部安全断开。"""
+        """Test all connections disconnect safely when concurrent upload raises an error."""
         mock_client = MagicMock()
         mock_client.session.dc_id = 5
         mock_client.session.auth_key = b"bot_auth_key"
@@ -242,7 +242,7 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(disconnected_senders), 4)
 
     async def test_media_transfer_helper_fallback(self):
-        """测试 MediaTransferHelper 在并发失败时能自动降级至原生传输。"""
+        """Test MediaTransferHelper falls back to native transfer when concurrent transfer fails."""
         mock_bot = MagicMock()
         mock_ub = MagicMock()
 
@@ -272,7 +272,7 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
                     mock_compat.assert_awaited_once()
 
     async def test_send_file_with_compat_fast_upload_success_and_fallback(self):
-        """测试 send_file_with_compat 并发上传成功与异常降级行为。"""
+        """Test send_file_with_compat concurrent upload success and fallback behavior."""
         mock_bot = MagicMock()
         mock_bot.send_file = AsyncMock(return_value=MagicMock(id=999))
         mock_ub = MagicMock()
@@ -295,7 +295,7 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
 
             fake_input_file = types.InputFileBig(id=123, parts=24, name="movie.mp4")
 
-            # 1. 成功场景：fast_upload_file 返回 InputFileBig，并传给 bot.send_file
+            # 1. Success: fast_upload_file returns InputFileBig and passes it to bot.send_file
             with patch("core.media_transfer.fast_upload_file", new_callable=AsyncMock) as mock_upload:
                 mock_upload.return_value = fake_input_file
                 await helper.send_file_with_compat(target_chat_id=-1001234, file=file_path)
@@ -303,13 +303,13 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
 
             mock_bot.send_file.reset_mock()
 
-            # 2. 失败降级场景：fast_upload_file 异常，回退传递原始文件路径
+            # 2. Fallback: fast_upload_file raises, falls back to original file path
             with patch("core.media_transfer.fast_upload_file", side_effect=Exception("Upload failure")):
                 await helper.send_file_with_compat(target_chat_id=-1001234, file=file_path)
                 mock_bot.send_file.assert_awaited_once_with(-1001234, file_path)
 
     async def test_send_file_with_compat_album_mixed_files(self):
-        """测试相册混合文件（小图片 + 大视频）分别按阈值触发并发加速。"""
+        """Test mixed album (small photo + large video) triggers concurrent upload only above threshold."""
         mock_bot = MagicMock()
         mock_bot.send_file = AsyncMock(return_value=[MagicMock(id=101), MagicMock(id=102)])
         mock_ub = MagicMock()
@@ -341,14 +341,14 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
                 album_files = [small_photo, large_video]
                 res = await helper.send_file_with_compat(target_chat_id=-1001234, file=album_files)
 
-                # fast_upload_file 只应对 12MB 的视频触发 1 次，不应对 500KB 图片触发
+                # fast_upload_file should only be called once for the 12MB video, not the 500KB photo
                 mock_upload.assert_awaited_once_with(
                     client=mock_bot,
                     file_path=large_video,
                     connection_count=4,
                 )
 
-                # 验证传递给 send_file 的列表：图片保持原路径，视频被替换为 InputFileBig
+                # Verify list passed to send_file: photo keeps path, video becomes InputFileBig
                 mock_bot.send_file.assert_awaited_once_with(
                     -1001234,
                     [small_photo, fake_video_input],
@@ -356,7 +356,7 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(res), 2)
 
     async def test_prepare_album_media_item_video_with_thumb(self):
-        """测试相册视频准备项能正确组装封面与视频文档属性。"""
+        """Test prepare_album_media_item assembles cover and video document attributes."""
         mock_bot = MagicMock()
         mock_bot.upload_file = AsyncMock(return_value=types.InputFile(888, 1, "thumb.jpg", ""))
         mock_ub = MagicMock()
@@ -410,7 +410,7 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
                 )
 
     async def test_large_download_mutex_lock(self):
-        """测试多个大文件并发下载时由 _large_download_lock 严格保证串行互斥，防止连接乘积放大。"""
+        """Test multiple large downloads are serialized by _large_download_lock to avoid connection explosion."""
         mock_bot = MagicMock()
         mock_ub = MagicMock()
         mock_ub.download_media = AsyncMock()
@@ -462,16 +462,16 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
                 res = await asyncio.gather(t1, t2, t3)
 
                 self.assertEqual(len(res), 3)
-                # 核心断言：同一瞬间最多只有 1 个大文件在下载，连接数严格控制在 5
+                # Core assertion: at most 1 large file downloading at a time, connections capped at 5
                 self.assertEqual(max_concurrent_downloads, 1)
 
     async def test_separated_download_and_upload_connections(self):
-        """测试上传与下载并发连接数可以独立设置并生效。"""
+        """Test upload and download connection counts can be configured independently."""
         mock_bot = MagicMock()
         mock_bot.send_file = AsyncMock(return_value=MagicMock(id=888))
         mock_ub = MagicMock()
 
-        # 1. 独立配置场景
+        # 1. Independent configuration
         helper_split = MediaTransferHelper(
             bot=mock_bot,
             userbot=mock_ub,
@@ -500,7 +500,7 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
             with open(out_file, "wb") as f:
                 f.write(b"S" * (15 * 1024 * 1024))
 
-            # 验证下载传递的是 fast_download_connections (7)
+            # Verify download uses fast_download_connections (7)
             with patch("core.media_transfer.fast_download_file", new_callable=AsyncMock) as mock_dl:
                 mock_dl.return_value = out_file
                 await helper_split.download_media_to_path(mock_msg, tmpdir)
@@ -512,7 +512,7 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
                     connection_count=7,
                 )
 
-            # 验证上传传递的是 fast_upload_connections (3)
+            # Verify upload uses fast_upload_connections (3)
             with patch("core.media_transfer.fast_upload_file", new_callable=AsyncMock) as mock_up:
                 mock_up.return_value = types.InputFileBig(id=1, parts=30, name="split_test.mp4")
                 await helper_split.send_file_with_compat(-100123, out_file)
@@ -522,7 +522,7 @@ class TestFastTelethon(unittest.IsolatedAsyncioTestCase):
                     connection_count=3,
                 )
 
-        # 2. 缺省配置场景：未单独配置时，均回退到 fast_transfer_connections
+        # 2. Fallback configuration: defaults to fast_transfer_connections when not set separately
         helper_fallback = MediaTransferHelper(
             bot=mock_bot,
             userbot=mock_ub,

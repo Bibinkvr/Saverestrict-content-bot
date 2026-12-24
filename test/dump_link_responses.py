@@ -83,11 +83,11 @@ async def dump_link(link: str, config_path: Path, out_path: Path) -> dict[str, A
     api_hash = cfg["api_hash"]
     phone = cfg.get("phone")
     if not phone:
-        raise RuntimeError("config.yaml 缺少 phone")
+        raise RuntimeError("Missing phone in config.yaml")
 
     parsed = parse_link(link)
     if not parsed:
-        raise ValueError("无法解析链接")
+        raise ValueError("Unable to parse link")
 
     treat_as_topic = False
     if parsed.is_private and parsed.msg_id and not parsed.topic_id and _is_private_topic_link(link):
@@ -102,7 +102,7 @@ async def dump_link(link: str, config_path: Path, out_path: Path) -> dict[str, A
     try:
         source_chat_id = await resolve_chat_id(client, parsed)
         if source_chat_id is None:
-            raise RuntimeError("无法解析 source chat id")
+            raise RuntimeError("Unable to resolve source chat id")
 
         fetch_mode = "chat"
         fetch_target: dict[str, Any] = {"chat_id": source_chat_id}
@@ -178,18 +178,18 @@ async def dump_link(link: str, config_path: Path, out_path: Path) -> dict[str, A
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="输入频道/群组/话题链接，导出 chat + 全量 message 的原始响应到 JSONL 文件。"
+        description="Dump raw Telegram chat and message responses for a channel/group/topic link to JSONL."
     )
-    parser.add_argument("link", help="Telegram 链接")
+    parser.add_argument("link", help="Telegram link")
     parser.add_argument(
         "--config",
         default="config.yaml",
-        help="配置文件路径（默认: config.yaml）",
+        help="Path to config file (default: config.yaml)",
     )
     parser.add_argument(
         "--out",
         default="",
-        help="输出文件路径（默认自动生成到 test/dumps/*.jsonl）",
+        help="Output file path (default: auto-generated under test/dumps/*.jsonl)",
     )
     return parser
 

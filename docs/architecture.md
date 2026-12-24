@@ -1,59 +1,58 @@
 # Architecture
 
-## 核心目标
+## Core Goal
 
-在“可访问性不稳定（私有源、禁止转发、频道封禁）”的前提下，尽量低成本且可恢复地完成消息搬运。
+Reliably forward messages at minimal cost under unstable accessibility (private sources, restricted forwarding, banned channels) with resumable progress.
 
-## 双客户端职责
+## Dual-Client Responsibilities
 
-- `Bot Client`: 指令入口、任务反馈、目标发送
-- `UserBot Client`: 受限读取、媒体下载、讨论群访问
+- `Bot Client`: Command entry point, task feedback, target delivery
+- `UserBot Client`: Restricted-source reading, media downloading, discussion group access
 
-设计原则：`UserBot 读，Bot 写`。只有在策略需要时才让 UserBot 参与写操作，降低风险面。
+Design principle: **UserBot reads, Bot writes**. UserBot participates in write operations only when required by a fallback strategy, minimizing account risk.
 
-## 模块边界
+## Module Boundaries
 
 - `bot/handlers.py`
-  - 命令注册
-  - 权限检查
-  - 私聊链接解析入口
+  - Command registration
+  - Permission checks
+  - Private-chat link resolution entry point
 - `bot/link_parser.py`
-  - 解析公开/私有链接、话题、评论参数
+  - Parse public/private links, forum topics, and comment parameters
 - `core/message_logic.py`
-  - 消息分类（text/media/album/empty）
-  - 相册候选判断与分组单元构建
+  - Message classification (`text`/`media`/`album`/`empty`, plus media type & caption resolution)
+  - Album candidate detection and forwarding unit grouping
 - `core/forwarder.py`
-  - 单条与相册的策略降级执行
+  - Strategy fallback execution for single messages and albums
 - `core/syncer.py`
-  - 历史消息拉取、断点续传、任务进度
+  - Historical message fetching, resume support, and task progress/ETA
 - `core/monitor.py`
-  - 实时事件监听、相册缓冲聚合
+  - Real-time event listening and album buffering
 - `core/rate_limiter.py`
-  - 全局节流与 FloodWait 退避
+  - Global rate limiting and `FloodWait` backoff
 - `db/models.py`
-  - 任务和消息映射持久化
+  - Task and message-mapping persistence
 
-## 统一消息判定
+## Unified Message Classification
 
-`private link`、`/sync`、`/monitor` 共享 `core/message_logic.py` 的规则，避免三处逻辑漂移：
+`private link`, `/sync`, and `/monitor` share the rules in `core/message_logic.py` to prevent logic drift:
 
-- 是否可作为文件媒体发送
-- 是否视为相册
-- 历史消息如何分组为单元
+- Whether a message can be sent as file media
+- Whether it is treated as part of an album
+- How historical messages are grouped into forwarding units
 
-## 策略链路
+## Strategy Chain
 
-单条 `forward_message` 与相册 `forward_album` 都遵循：
+Both `forward_message` and `forward_album` follow:
 
-1. Bot 直接处理
-2. UserBot 读取 + Bot 处理
-3. UserBot 下载 + Bot 上传
-4. 发失败标记
+1. Bot direct
+2. UserBot read + Bot write (with UserBot server-side copy fallback for private unrestricted sources)
+3. UserBot download + Bot upload
+4. Failure marker (`#fail2forward`)
 
-## 数据模型
+## Data Model
 
-- `tasks`: 任务定义、状态、断点
-- `message_map`: 源消息与目标消息映射
+- `tasks`: task definition, status, checkpoint
+- `message_map`: source-to-target message ID mapping
 
-`sync` 依赖 `last_synced_msg_id` 实现断点续传。
-
+`sync` relies on `last_synced_msg_id` to support resuming after pauses or restarts.

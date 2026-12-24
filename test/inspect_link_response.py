@@ -56,27 +56,27 @@ async def inspect_link(link: str, config_path: Path) -> dict[str, Any]:
     api_hash = cfg["api_hash"]
     phone = cfg.get("phone")
     if not phone:
-        raise RuntimeError("config.yaml 缺少 phone")
+        raise RuntimeError("Missing phone in config.yaml")
 
     parsed = parse_link(link)
     if not parsed:
-        raise ValueError("无法解析链接")
+        raise ValueError("Unable to parse link")
     if not parsed.msg_id:
-        raise ValueError("链接缺少消息 ID")
+        raise ValueError("Link is missing message ID")
 
     client = TelegramClient("sessions/userbot", api_id, api_hash)
     await client.start(phone=phone)
     try:
         source_chat_id = await resolve_chat_id(client, parsed)
         if source_chat_id is None:
-            raise RuntimeError("无法解析 source chat id")
+            raise RuntimeError("Unable to resolve source chat id")
 
         fetch_chat_id = source_chat_id
         fetch_msg_id = parsed.msg_id
         if parsed.comment_id:
             linked = await resolve_linked_chat(client, source_chat_id)
             if linked is None:
-                raise RuntimeError("comment 链接无法解析 discussion chat")
+                raise RuntimeError("Unable to resolve discussion chat for comment link")
             fetch_chat_id = linked
             fetch_msg_id = parsed.comment_id
 
@@ -102,18 +102,18 @@ async def inspect_link(link: str, config_path: Path) -> dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="根据 Telegram 消息链接打印 chat/message 原始回应体。"
+        description="Print raw Telegram chat/message response bodies for a message link."
     )
-    parser.add_argument("link", help="Telegram 消息链接")
+    parser.add_argument("link", help="Telegram message link")
     parser.add_argument(
         "--config",
         default="config.yaml",
-        help="配置文件路径（默认: config.yaml）",
+        help="Path to config file (default: config.yaml)",
     )
     parser.add_argument(
         "--pretty",
         action="store_true",
-        help="格式化 JSON 输出",
+        help="Pretty-print JSON output",
     )
     return parser
 
