@@ -1,61 +1,60 @@
 #!/bin/bash
 
-# 遇到错误即刻退出
+# Exit immediately on error
 set -e
 
-# 获取当前工作目录
+# Get current working directory
 APP_DIR=$(pwd)
 SERVICE_NAME="forward-bot"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 CURRENT_USER=$(whoami)
 
 echo "====================================="
-echo "  🚀 开始安装 TG-Sync-AutoForward-SaveRestricted-Bot (Debian)"
+echo "  🚀 Installing TG-Sync-AutoForward-SaveRestricted-Bot (Debian)"
 echo "====================================="
 
-# 检查是否以 root 或 sudo 运行（因为写入 /etc/systemd/ 需要权限）
+# Ensure script is run as root/sudo (writing to /etc/systemd/ requires privileges)
 if [ "$EUID" -ne 0 ]; then
-  echo "❌ 请使用 root 权限运行此脚本 (例如: sudo bash install.sh)"
+  echo "❌ Please run this script as root (e.g. sudo bash install.sh)"
   exit 1
 fi
 
-# 检查 config.yaml 是否存在
+# Check if config.yaml exists
 if [ ! -f "${APP_DIR}/config.yaml" ]; then
-    echo "⚠️ 警告：未找到 config.yaml 文件！"
-    echo "请在继续启动服务前，复制 config.example.yaml 为 config.yaml 并填好配置哦。"
+    echo "⚠️ Warning: config.yaml not found!"
+    echo "Please copy config.example.yaml to config.yaml and fill in your credentials before starting."
 fi
 
-echo "📦 正在创建 Python 虚拟环境 (venv)..."
-# 如果没有安装 python3-venv，可能需要提示
+echo "📦 Creating Python virtual environment (venv)..."
 if ! command -v python3 &> /dev/null; then
-    echo "❌ 找不到 python3，请先执行: apt update && apt install python3 python3-venv python3-pip"
+    echo "❌ python3 not found. Please run: apt update && apt install python3 python3-venv python3-pip"
     exit 1
 fi
 
 if [ ! -d "venv" ]; then
     python3 -m venv venv
 else
-    echo "✅ 发现已有的 venv，跳过创建..."
+    echo "✅ Existing venv found, skipping creation..."
 fi
-# 激活环境
+# Activate environment
 source venv/bin/activate
 
-echo "⬇️ 正在安装依赖..."
+echo "⬇️ Installing dependencies..."
 pip install --upgrade pip
 if [ -f "requirements.txt" ]; then
     pip install --upgrade -r requirements.txt
 else
-    echo "⚠️ 找不到 requirements.txt，跳过安装依赖。"
+    echo "⚠️ requirements.txt not found, skipping dependency installation."
 fi
 
-echo "🔍 检查加速模块 (cryptg)..."
+echo "🔍 Checking acceleration module (cryptg)..."
 if python3 -c "import cryptg" &> /dev/null; then
-    echo "✅ cryptg 加速模块已成功加载 (C/Rust AES)"
+    echo "✅ cryptg acceleration module loaded (C/Rust AES)"
 else
-    echo "⚠️ 未检测到 cryptg，当前使用低速 pure-python pyaes。若安装失败请确认是否安装: build-essential python3-dev"
+    echo "⚠️ cryptg not found; falling back to slower pure-python pyaes. If install failed, ensure build-essential and python3-dev are installed."
 fi
 
-echo "⚙️ 正在生成 Systemd 服务文件: ${SERVICE_FILE}"
+echo "⚙️ Generating systemd service file: ${SERVICE_FILE}"
 cat > "${SERVICE_FILE}" << EOF
 [Unit]
 Description=Telegram Forwarder Bot service
@@ -75,21 +74,21 @@ StartLimitBurst=10
 WantedBy=multi-user.target
 EOF
 
-echo "🔄 重新加载 Systemd 配置..."
+echo "🔄 Reloading systemd configuration..."
 systemctl daemon-reload
 
-echo "✅ 设置服务开机自启..."
+echo "✅ Enabling service on boot..."
 systemctl enable ${SERVICE_NAME}.service
 
-echo "▶️ 启动服务..."
+echo "▶️ Starting service..."
 systemctl restart ${SERVICE_NAME}.service
 
 echo "====================================="
-echo "🎉 安装完成且服务已启动！"
+echo "🎉 Installation complete and service started!"
 echo "====================================="
-echo "常用系统命令指令:"
-echo "状态检查  : systemctl status ${SERVICE_NAME}"
-echo "查看日志  : journalctl -u ${SERVICE_NAME} -f"
-echo "停止服务  : systemctl stop ${SERVICE_NAME}"
-echo "重启服务  : systemctl restart ${SERVICE_NAME}"
-echo "禁用自启  : systemctl disable ${SERVICE_NAME}"
+echo "Useful systemd commands:"
+echo "Check status   : systemctl status ${SERVICE_NAME}"
+echo "Follow logs    : journalctl -u ${SERVICE_NAME} -f"
+echo "Stop service   : systemctl stop ${SERVICE_NAME}"
+echo "Restart service: systemctl restart ${SERVICE_NAME}"
+echo "Disable service: systemctl disable ${SERVICE_NAME}"

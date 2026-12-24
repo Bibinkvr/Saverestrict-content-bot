@@ -1,53 +1,52 @@
-# Telegram API 配置（从 https://my.telegram.org 获取）
+# Telegram API configuration (get from https://my.telegram.org)
 api_id: 12345678
 api_hash: "your_api_hash_here"
 
-# Bot Token（从 @BotFather 获取）
+# Bot Token (get from @BotFather)
 bot_token: "your_bot_token_here"
 
-# UserBot 手机号配置（国际格式，如 +8613800138000）
-# 支持单个手机号（兼容旧版）：
+# UserBot phone number configuration (international format, e.g. +8613800138000)
+# Supports a single phone number (backward compatible):
 # phone: "+8613800138000"
-# 或按优先级顺序配置多个 UserBot（遇到私有群时将按从上到下的顺序依次探测）：
+# Or configure multiple UserBots in priority order (probed top-to-bottom for private groups):
 phones:
   - "+8613800138000"
   - "+852000000"
 
-# 管理员 Telegram User ID 列表
+# List of admin Telegram User IDs
 admin_ids:
   - 123456789
 
-# 限流配置
+# Rate limit configuration
 rate_limit:
-  batch_size: 100 # 每批获取消息数
-  forward_interval: [1, 2] # 每条转发间隔范围（秒）
-  batch_pause_every: 50 # 每转发N条后休息
-  batch_pause_time: [30, 60] # 休息时间范围（秒）
-  flood_wait_multiplier: 2 # FloodWait后间隔翻倍系数
-  max_flood_wait: 300 # 最大等待时间（秒），超过则暂停并通知
+  batch_size: 100 # Number of messages fetched per batch
+  forward_interval: [1, 2] # Delay range between each forwarded message (seconds)
+  batch_pause_every: 50 # Pause after every N forwarded messages
+  batch_pause_time: [30, 60] # Pause duration range (seconds)
+  flood_wait_multiplier: 2 # Interval multiplier after a FloodWait
+  max_flood_wait: 300 # Maximum wait time (seconds); pauses and notifies if exceeded
 
-# 传输性能调优（下载+上传链路）
+# Transfer performance tuning (download + upload pipeline)
 transfer:
-  enable_fast_transfer: true # 是否启用 FastTelethon 多连接并发传输加速
-  fast_download_connections: 6 # 下载并发连接数（推荐 4-8，UserBot 拉流）
-  fast_upload_connections: 4 # 上传并发连接数（推荐 3-4，Bot 传输）
-  fast_transfer_connections: 4 # 兼容兜底并发连接数（未单独指定时生效）
-  fast_transfer_min_size_mb: 10 # 启用多连接的最小文件体积（低于此值走原生传输）
-  album_download_concurrency: 3 # 相册并发下载数（建议 2-4）
-  upload_part_size_kb: 512 # 上传分片大小，范围 32-512
-  download_part_size_kb: 512 # 下载分片大小，范围 32-512（部分 Telethon 版本可能忽略）
+  enable_fast_transfer: true # Enable FastTelethon multi-connection concurrent transfer acceleration
+  fast_download_connections: 6 # Concurrent download connections (recommended: 4-8, UserBot stream)
+  fast_upload_connections: 4 # Concurrent upload connections (recommended: 3-4, Bot transfer)
+  fast_transfer_connections: 4 # Fallback concurrent connections (used when not specified separately)
+  fast_transfer_min_size_mb: 10 # Minimum file size (MB) to enable multi-connection transfer (smaller files use native transfer)
+  album_download_concurrency: 3 # Concurrent album downloads (recommended: 2-4)
+  upload_part_size_kb: 512 # Upload part size in KB (range: 32-512)
+  download_part_size_kb: 512 # Download part size in KB (range: 32-512; may be ignored by some Telethon versions)
 
-# 是否允许非管理员使用链接解析
+# Whether to allow non-admins to use link resolution
 allow_public_resolve: true
 
-# 私聊解析返回消息时，是否在文字末尾嵌入原消息来源链接（格式：[Source Link](url)）
+# Append the original message link at the end of text when resolving in private chat (format: [Source Link](url))
 append_source_link: true
 
-# 转发过滤与文案配置
+# Forwarding filter and caption settings
 forward_filter:
-  # 允许转发的消息类型：video, document（或 file）, photo, text；留空 [] 表示全部转发
+  # Allowed message types: video, document (or file), photo, text. Empty list [] = forward all.
   allowed_types: []
-  # 文案模式："original"（保留原文案）、"none"（清空文案）、"custom"（使用 custom_caption）
+  # Caption mode: "original" (keep source caption), "none" (no caption), "custom" (use custom_caption)
   caption_mode: "original"
   custom_caption: ""
-
