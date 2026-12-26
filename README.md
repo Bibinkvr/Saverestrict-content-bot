@@ -122,8 +122,8 @@ See [`config.example.yaml`](config.example.yaml) for full comments:
    Choose `"original"` (keep source caption), `"none"` (strip all captions), or `"custom"` (apply `custom_caption`). When `"none"` or `"custom"` is active, native `drop_author` forwarding is automatically bypassed so captions are stripped or replaced on every message. Configure via `/settings`, `/setcaption <text>`, or `config.yaml`.
 3. **Estimated Time (ETA) & Elapsed Reporting**
    `/sync` posts an initial rate-limit baseline ETA right after scanning (`📊 Scan complete ... Estimated time: ~...`), and both `/sync` (every 50 forwarded messages) and `/syncrestrictedmsg` (per batch) post live `⏱ Elapsed | ETA` updates based on actual throughput.
-4. **Strategy 2 UserBot Server-Side Copy Fallback**
-   For private unrestricted source channels where the Bot is not a member, Strategy 2 automatically falls back to UserBot server-side copying (zero download/upload) whenever the UserBot has permission to post in the target channel, avoiding slow Strategy 3 download + re-upload cycles.
+4. **Strategy 2 UserBot Server-Side Copy Fallback (Opt-In)**
+   When `allow_userbot_write: true` is set in `config.yaml`, Strategy 2 can fall back to UserBot server-side copying (zero download/upload) for private unrestricted source channels where the Bot is not a member. By default, `allow_userbot_write: false` keeps the UserBot strictly read-only to protect your UserBot account from Telegram anti-spam limits.
 
 ## Source Access Requirements
 

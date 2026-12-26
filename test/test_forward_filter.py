@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 from telethon.tl.types import (
     DocumentAttributeVideo,
@@ -82,6 +82,31 @@ class TestForwardFilter(unittest.TestCase):
         self.assertEqual(fwd._format_caption("Original"), "Custom Tag")
         self.assertEqual(fwd.media.caption_mode, "custom")
         self.assertEqual(fwd.media.custom_caption, "Custom Tag")
+
+
+class TestForwarderUserBotWriteGuard(unittest.IsolatedAsyncioTestCase):
+    async def test_allow_userbot_write_false_skips_userbot_copy(self):
+        bot = MagicMock()
+        bot.send_message = AsyncMock(side_effect=RuntimeError("invalid media"))
+        ub = MagicMock()
+        ub.get_messages = AsyncMock(return_value=SimpleNamespace(id=1, media=None, text="hi"))
+        ub.send_message = AsyncMock()
+
+        fwd = Forwarder(
+            bot=bot,
+            userbot=ub,
+            config={"allow_userbot_write": False},
+            rate_limiter=MagicMock(),
+        )
+        res = await fwd._try_userbot_read_bot_forward(
+            source_chat_id=-1001,
+            msg_id=1,
+            target_chat_id=-1002,
+            mode="copy",
+            topic_id=None,
+        )
+        self.assertIsNone(res)
+        ub.send_message.assert_not_awaited()
 
 
 if __name__ == "__main__":

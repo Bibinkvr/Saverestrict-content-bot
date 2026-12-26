@@ -20,9 +20,9 @@ admin_ids:
 # Rate limit configuration
 rate_limit:
   batch_size: 100 # Number of messages fetched per batch
-  forward_interval: [1, 2] # Delay range between each forwarded message (seconds)
-  batch_pause_every: 50 # Pause after every N forwarded messages
-  batch_pause_time: [30, 60] # Pause duration range (seconds)
+  forward_interval: [3, 6] # Delay range between each forwarded message (seconds)
+  batch_pause_every: 30 # Pause after every N forwarded messages
+  batch_pause_time: [60, 120] # Pause duration range (seconds)
   flood_wait_multiplier: 2 # Interval multiplier after a FloodWait
   max_flood_wait: 300 # Maximum wait time (seconds); pauses and notifies if exceeded
 
@@ -42,6 +42,9 @@ allow_public_resolve: true
 
 # Append the original message link at the end of text when resolving in private chat (format: [Source Link](url))
 append_source_link: true
+
+# Keep UserBot strictly read-only in Strategy 2 (false = safer, avoids UserBot spam limits; true = allow UserBot server-side copy)
+allow_userbot_write: false
 
 # Forwarding filter and caption settings
 forward_filter:

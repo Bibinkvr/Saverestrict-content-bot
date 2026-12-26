@@ -53,6 +53,7 @@ class Forwarder:
         filter_cfg = (config or {}).get("forward_filter", {})
         self.caption_mode = str(filter_cfg.get("caption_mode", "original")).strip().lower()
         self.custom_caption = str(filter_cfg.get("custom_caption", "") or "")
+        self.allow_userbot_write = bool((config or {}).get("allow_userbot_write", False))
 
         self.media = MediaTransferHelper(
             bot=self.bot,
@@ -502,7 +503,9 @@ class Forwarder:
                     result = await self._copy_message(
                         self.bot, msg, target_chat_id, topic_id)
                 except Exception as bot_err:
-                    # Bot cannot reuse UserBot's private file_reference; try UserBot server-side copy if it can post to target
+                    if not self.allow_userbot_write:
+                        raise
+                    # Bot cannot reuse UserBot's private file_reference; try UserBot server-side copy only when enabled
                     logger.info("Strategy 2: msg=%s Bot copy failed (%s), trying UserBot server-side copy",
                                 msg_id, type(bot_err).__name__)
                     result = await self._copy_message(
@@ -536,6 +539,8 @@ class Forwarder:
                 try:
                     result = await self._copy_album(self.bot, msgs, target_chat_id, topic_id)
                 except Exception as bot_err:
+                    if not self.allow_userbot_write:
+                        raise
                     logger.info("Strategy 2 album: Bot copy failed (%s), trying UserBot server-side copy",
                                 type(bot_err).__name__)
                     result = await self._copy_album(ub, msgs, target_chat_id, topic_id)
