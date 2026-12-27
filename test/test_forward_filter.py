@@ -108,6 +108,21 @@ class TestForwarderUserBotWriteGuard(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(res)
         ub.send_message.assert_not_awaited()
 
+    async def test_download_cap_skips_oversized_file(self):
+        fwd = Forwarder(
+            bot=MagicMock(),
+            userbot=MagicMock(),
+            config={"transfer": {"max_download_size_mb": 100}},
+            rate_limiter=MagicMock(),
+        )
+        big_msg = SimpleNamespace(
+            id=42,
+            file=SimpleNamespace(size=200 * 1024 * 1024, name="big.mp4", ext=".mp4"),
+            media=None,
+        )
+        path = await fwd.media.download_media_to_path(big_msg, ".")
+        self.assertIsNone(path)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,8 @@ class UserBotManager:
         self.config = config
         self.api_id = config.get("api_id")
         self.api_hash = config.get("api_hash")
+        rl_cfg = (config or {}).get("rate_limit", {})
+        self.access_check_delay_sec = max(0.0, float(rl_cfg.get("access_check_delay_ms", 0)) / 1000.0)
 
         # Normalize phone list, preserving configured order
         phones_cfg = config.get("phones")
@@ -295,6 +297,8 @@ class UserBotManager:
         # Round 1 probe: check local session cache in configured order
         # -------------------------------------------------------------
         for idx, client in enumerate(self.clients):
+            if idx > 0 and self.access_check_delay_sec > 0:
+                await asyncio.sleep(self.access_check_delay_sec)
             accessible, conn_err = await self._probe_client_access(
                 idx, client, int_chat_id, msg_id, refresh_dialogs=False
             )

@@ -328,6 +328,20 @@ class RestrictedSyncer(SyncComponentBase):
                 )
             return
 
+        if bool((self.config or {}).get("skip_duplicates", True)):
+            seen_ids = await models.get_forwarded_source_ids(
+                self.db, source_chat_id, target_chat_id
+            )
+            if seen_ids:
+                restricted_ids = [mid for mid in restricted_ids if mid not in seen_ids]
+                if not restricted_ids:
+                    await models.update_task_status(self.db, task_id, "completed")
+                    await _update_progress(
+                        f"✅ Scan complete: {total_scanned} message(s)\n"
+                        f"All restricted messages were already forwarded (duplicates skipped)"
+                    )
+                    return
+
         total = len(restricted_ids)
         logger.info("Restricted sync #%s scanned %d message(s), found %d restricted", task_id, total_scanned, total)
         await _update_progress(

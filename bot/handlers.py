@@ -1237,20 +1237,26 @@ def register_handlers(bot: TelegramClient, userbot: TelegramClient,
         selected_text = ", ".join(allowed) if allowed else "All (no filter)"
         cap_preview = custom_caption if custom_caption else "(empty)"
 
+        tr = config.get("transfer", {})
+        skip_dups = bool(config.get("skip_duplicates", True))
         text = (
             "⚙️ Current Settings:\n\n"
             "📌 Forward Filter:\n"
             f"• Selected items: {selected_text}\n"
             f"• Caption mode: {caption_mode}\n"
             f"• Custom caption: {cap_preview}\n"
+            f"• Skip duplicates: {'✅ On' if skip_dups else '❌ Off'}\n"
             "  (Use `/setcaption <text>` to change custom caption)\n\n"
-            "⏱ Rate Limit:\n"
+            "⏱ Rate Limit & Transfer:\n"
             f"• batch_size: {rl.get('batch_size', 100)}\n"
-            f"• forward_interval: {rl.get('forward_interval', [2, 5])}\n"
-            f"• batch_pause_every: {rl.get('batch_pause_every', 50)}\n"
-            f"• batch_pause_time: {rl.get('batch_pause_time', [30, 60])}\n"
-            f"• flood_wait_multiplier: {rl.get('flood_wait_multiplier', 2)}\n"
-            f"• max_flood_wait: {rl.get('max_flood_wait', 300)}"
+            f"• forward_interval: {rl.get('forward_interval', [5, 8])}s\n"
+            f"• batch_pause_every: {rl.get('batch_pause_every', 30)}\n"
+            f"• batch_pause_time: {rl.get('batch_pause_time', [60, 120])}s\n"
+            f"• flood_wait_buffer: {rl.get('flood_wait_buffer', [8, 13])}s\n"
+            f"• max_flood_wait: {rl.get('max_flood_wait', 60)}s\n"
+            f"• max_retries: {rl.get('max_retries', 5)}\n"
+            f"• fast_download_connections: {tr.get('fast_download_connections', 8)}\n"
+            f"• max_download_size_mb: {tr.get('max_download_size_mb', 2048)} MB"
         )
 
         type_row = []

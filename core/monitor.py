@@ -130,6 +130,12 @@ class MonitorManager(ForwardingComponent):
             allowed_types = (self.config or {}).get("forward_filter", {}).get("allowed_types")
             if allowed_types and not is_allowed_media_type(event.message, allowed_types):
                 return
+            if bool((self.config or {}).get("skip_duplicates", True)):
+                if await models.is_message_forwarded(
+                    self.db, source_chat_id, target_chat_id, event.message.id
+                ):
+                    logger.info("Monitor #%s skipped duplicate msg=%s", task_id, event.message.id)
+                    return
 
             logger.info("Monitor #%s received new message: chat=%s msg=%s",
                         task_id, source_chat_id, event.message.id)

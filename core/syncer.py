@@ -263,6 +263,21 @@ class Syncer(ForwardingComponent):
                 task_id, total_scanned, len(all_msgs), allowed_types,
             )
 
+        skip_duplicates = bool((self.config or {}).get("skip_duplicates", True))
+        if skip_duplicates and all_msgs:
+            seen_ids = await models.get_forwarded_source_ids(
+                self.db, source_chat_id, target_chat_id
+            )
+            if seen_ids:
+                before_dup = len(all_msgs)
+                all_msgs = [m for m in all_msgs if m.id not in seen_ids]
+                skipped_dups = before_dup - len(all_msgs)
+                if skipped_dups:
+                    logger.info(
+                        "Sync task #%s skipped %d duplicate message(s) already in target %s",
+                        task_id, skipped_dups, target_chat_id,
+                    )
+
         total = len(all_msgs)
         logger.info("Sync task #%s fetched %d message(s)", task_id, total)
         units = build_forward_units(all_msgs)
@@ -277,7 +292,8 @@ class Syncer(ForwardingComponent):
         avg_pause = (float(batch_pause[0]) + float(batch_pause[1])) / 2 if len(batch_pause) >= 2 else 45.0
         est_secs = len(units) * avg_interval + (len(units) // batch_every) * avg_pause
         await _update_progress(
-            f"📊 Scan complete: {total} message(s) ({len(units)} unit(s))"
+            f"📊 Scan complete: {total} message(s) ({len(units)} unit(s))\n"
+            f"{self._build_progress_bar(0, total)}"
             f"\n• Restricted: {restricted_messages} (will forward via Takeout)"
             f"\n• Regular: {max(total - restricted_messages, 0)}"
             f"\n• Estimated time (rate-limit baseline): ~{self._format_duration(est_secs)}"

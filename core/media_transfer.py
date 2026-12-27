@@ -21,7 +21,8 @@ class MediaTransferHelper:
                  fast_download_connections: int | None = None,
                  fast_upload_connections: int | None = None,
                  caption_mode: str = "original",
-                 custom_caption: str = ""):
+                 custom_caption: str = "",
+                 max_download_size_mb: int = 2048):
         self.bot = bot
         self.userbot = userbot
         self.upload_part_size_kb = upload_part_size_kb
@@ -29,6 +30,7 @@ class MediaTransferHelper:
         self.enable_fast_transfer = enable_fast_transfer
         self.caption_mode = caption_mode
         self.custom_caption = custom_caption
+        self.max_download_size_mb = max(0, int(max_download_size_mb))
         default_conn = max(1, int(fast_transfer_connections))
         self.fast_transfer_connections = default_conn
         self.fast_download_connections = (
@@ -172,9 +174,19 @@ class MediaTransferHelper:
                                      userbot: TelegramClient | None = None) -> str | None:
         path = self.build_download_target_path(msg, tmpdir)
         ub = userbot or self.userbot
+        file_size = self.get_message_file_size(msg)
+        if (
+            self.max_download_size_mb > 0
+            and file_size
+            and file_size > self.max_download_size_mb * 1024 * 1024
+        ):
+            logger.warning(
+                "[MediaTransfer] Skipping download: msg_id=%s size=%.2f MB exceeds cap %d MB",
+                msg.id, file_size / (1024 * 1024), self.max_download_size_mb,
+            )
+            return None
 
         if self.enable_fast_transfer and ub:
-            file_size = self.get_message_file_size(msg)
             min_bytes = self.fast_transfer_min_size_mb * 1024 * 1024
             if file_size and file_size >= min_bytes:
                 async with self._large_download_lock:

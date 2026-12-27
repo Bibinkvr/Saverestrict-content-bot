@@ -54,6 +54,10 @@ class Forwarder:
         self.caption_mode = str(filter_cfg.get("caption_mode", "original")).strip().lower()
         self.custom_caption = str(filter_cfg.get("custom_caption", "") or "")
         self.allow_userbot_write = bool((config or {}).get("allow_userbot_write", False))
+        rl_cfg = (config or {}).get("rate_limit", {})
+        self.flood_wait_buffer = rl_cfg.get("flood_wait_buffer", [8, 13])
+        self.max_retries = max(1, int(rl_cfg.get("max_retries", 5)))
+        self.max_download_size_mb = max(0, int(transfer_cfg.get("max_download_size_mb", 2048)))
 
         self.media = MediaTransferHelper(
             bot=self.bot,
@@ -67,6 +71,7 @@ class Forwarder:
             fast_upload_connections=self.fast_upload_connections,
             caption_mode=self.caption_mode,
             custom_caption=self.custom_caption,
+            max_download_size_mb=self.max_download_size_mb,
         )
 
     def _format_caption(self, original_text: str | None) -> str:
@@ -805,15 +810,27 @@ class Forwarder:
         return []
 
     async def _handle_flood(self, error: errors.FloodWaitError,
-                            retry_func, *args):
+                            retry_func, *args, _retry_count: int = 0):
         wait_seconds = error.seconds
         if wait_seconds > self.rl.max_flood_wait:
             logger.error("FloodWait %ds exceeds max_flood_wait %ds; aborting", wait_seconds, self.rl.max_flood_wait)
             return None
-        logger.warning("FloodWaitError: waiting %ds before retry", wait_seconds)
+        if _retry_count >= self.max_retries:
+            logger.error("FloodWait retry limit (%d) reached; aborting", self.max_retries)
+            return None
+        buf = self.flood_wait_buffer
+        extra = random.uniform(float(buf[0]), float(buf[1])) if isinstance(buf, (list, tuple)) and len(buf) >= 2 else 0.0
+        total_wait = wait_seconds + extra
+        logger.warning("FloodWaitError: waiting %.1fs (%ds + %.1fs buffer) before retry (%d/%d)",
+                       total_wait, wait_seconds, extra, _retry_count + 1, self.max_retries)
         self.rl.on_flood_wait()
-        await asyncio.sleep(wait_seconds)
-        return await retry_func(*args)
+        await asyncio.sleep(total_wait)
+        try:
+            return await retry_func(*args)
+        except errors.FloodWaitError as next_err:
+            return await self._handle_flood(
+                next_err, retry_func, *args, _retry_count=_retry_count + 1
+            )
 
     @staticmethod
     def _reply_to(topic_id: int | None) -> int | None:

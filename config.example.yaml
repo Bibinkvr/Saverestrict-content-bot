@@ -25,6 +25,9 @@ rate_limit:
   batch_pause_time: [60, 120] # Pause duration range (seconds)
   flood_wait_multiplier: 2 # Interval multiplier after a FloodWait
   max_flood_wait: 60 # Maximum wait time (seconds); pauses and notifies if exceeded
+  flood_wait_buffer: [8, 13] # Extra random buffer (seconds) added after FloodWait
+  max_retries: 5 # Maximum FloodWait retries per message/album
+  access_check_delay_ms: 3000 # Delay (ms) between probing multiple UserBot accounts
 
 # Transfer performance tuning (download + upload pipeline)
 transfer:
@@ -33,6 +36,7 @@ transfer:
   fast_upload_connections: 4 # Concurrent upload connections (recommended: 3-4, Bot transfer)
   fast_transfer_connections: 4 # Fallback concurrent connections (used when not specified separately)
   fast_transfer_min_size_mb: 10 # Minimum file size (MB) to enable multi-connection transfer (smaller files use native transfer)
+  max_download_size_mb: 2048 # Per-file download cap in MB (0 = unlimited)
   album_download_concurrency: 3 # Concurrent album downloads (recommended: 2-4)
   upload_part_size_kb: 512 # Upload part size in KB (range: 32-512)
   download_part_size_kb: 512 # Download part size in KB (range: 32-512; may be ignored by some Telethon versions)
@@ -45,6 +49,9 @@ append_source_link: true
 
 # Keep UserBot strictly read-only in Strategy 2 (false = safer, avoids UserBot spam limits; true = allow UserBot server-side copy)
 allow_userbot_write: false
+
+# Skip messages already forwarded from the same source to the same target
+skip_duplicates: true
 
 # Forwarding filter and caption settings
 forward_filter:

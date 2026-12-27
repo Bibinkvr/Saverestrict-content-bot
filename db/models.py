@@ -57,3 +57,32 @@ async def get_all_active_tasks(db: Database) -> list[dict]:
         "SELECT * FROM tasks WHERE status IN ('running', 'paused', 'failed') ORDER BY id DESC"
     )
     return [dict(r) for r in await cursor.fetchall()]
+
+
+async def get_forwarded_source_ids(
+    db: Database, source_chat_id: int, target_chat_id: int
+) -> set[int]:
+    """Return all source_msg_ids already forwarded from source_chat_id to target_chat_id."""
+    cursor = await db.db.execute(
+        """SELECT m.source_msg_id
+           FROM message_map m
+           JOIN tasks t ON m.task_id = t.id
+           WHERE t.source_chat_id = ? AND t.target_chat_id = ?""",
+        (source_chat_id, target_chat_id),
+    )
+    return {row[0] for row in await cursor.fetchall()}
+
+
+async def is_message_forwarded(
+    db: Database, source_chat_id: int, target_chat_id: int, source_msg_id: int
+) -> bool:
+    """Check whether source_msg_id was already forwarded to target_chat_id."""
+    cursor = await db.db.execute(
+        """SELECT 1
+           FROM message_map m
+           JOIN tasks t ON m.task_id = t.id
+           WHERE t.source_chat_id = ? AND t.target_chat_id = ? AND m.source_msg_id = ?
+           LIMIT 1""",
+        (source_chat_id, target_chat_id, source_msg_id),
+    )
+    return (await cursor.fetchone()) is not None
