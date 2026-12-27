@@ -20,16 +20,16 @@ admin_ids:
 # Rate limit configuration
 rate_limit:
   batch_size: 100 # Number of messages fetched per batch
-  forward_interval: [3, 6] # Delay range between each forwarded message (seconds)
+  forward_interval: [5, 8] # Delay range between each forwarded message (seconds)
   batch_pause_every: 30 # Pause after every N forwarded messages
   batch_pause_time: [60, 120] # Pause duration range (seconds)
   flood_wait_multiplier: 2 # Interval multiplier after a FloodWait
-  max_flood_wait: 300 # Maximum wait time (seconds); pauses and notifies if exceeded
+  max_flood_wait: 60 # Maximum wait time (seconds); pauses and notifies if exceeded
 
 # Transfer performance tuning (download + upload pipeline)
 transfer:
   enable_fast_transfer: true # Enable FastTelethon multi-connection concurrent transfer acceleration
-  fast_download_connections: 6 # Concurrent download connections (recommended: 4-8, UserBot stream)
+  fast_download_connections: 8 # Concurrent download connections (recommended: 4-8, UserBot stream)
   fast_upload_connections: 4 # Concurrent upload connections (recommended: 3-4, Bot transfer)
   fast_transfer_connections: 4 # Fallback concurrent connections (used when not specified separately)
   fast_transfer_min_size_mb: 10 # Minimum file size (MB) to enable multi-connection transfer (smaller files use native transfer)
